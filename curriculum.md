@@ -154,6 +154,54 @@ The theory questions senior and staff ML interviews probe: why models generalize
 - [ ] 9.7 Unsupervised learning — k-means, PCA, anomaly detection, contrastive embeddings
 - [ ] 9.8 Transformers from first principles — attention, positions, tokens, FLOPs, scaling laws
 
+## Module 10: Product Data Science
+
+What a staff product data scientist loop tests beyond ML: reading analysis code for bugs, experimentation, metrics and
+product cases. Written for a consumer generative-AI app (Suno Mobile Consumer Create). Practice material lives in
+`product-ds/`; these topics are not built in the game yet.
+
+### 10A: Code Reading
+- [ ] 10A.1 The code-reading round — what is graded, and a protocol for reading a query out loud
+- [ ] 10A.2 Joins and grain — fan-out, dropped rows, filters that turn a LEFT JOIN into an inner join
+- [ ] 10A.3 Aggregation and denominators — NULLs, COUNT vs COUNT DISTINCT, ratio of averages, integer division
+- [ ] 10A.4 Time — windows, right-censoring, time zones, event ordering, latest-row logic
+- [ ] 10A.5 Experiment analysis code — unit of analysis, pre-assignment data, peeking, post-treatment covariates
+- [ ] 10A.6 pandas and modelling code — merge fan-out, label leakage, group and time splits
+
+### 10B: Experimentation
+- [ ] 10B.1 Experiment design — unit, randomization, power, minimum detectable effect, duration
+- [ ] 10B.2 Validity checks — sample ratio mismatch, A/A tests, novelty, interference between users
+- [ ] 10B.3 Analysis — t-tests, ratio metrics and the delta method, variance reduction (CUPED), multiple testing
+- [ ] 10B.4 Sequential testing — why peeking inflates false positives, and the tests that allow looking
+- [ ] 10B.5 When you cannot randomize — difference-in-differences, synthetic control, regression discontinuity
+- [ ] 10B.6 Launch decisions — mixed results, guardrails, heterogeneous effects, long-term holdouts
+
+### 10C: Metrics & Measurement
+- [ ] 10C.1 North-star metrics and metric trees — from company goal to team input metrics
+- [ ] 10C.2 Activation and magic moments — finding the behaviour that predicts retention without mistaking it for a cause
+- [ ] 10C.3 Engagement and retention — cohorts, retention curves, DAU/MAU, power-user curves
+- [ ] 10C.4 Measuring generative output quality — implicit signals: regenerate, listen-through, save, share
+- [ ] 10C.5 Guardrails and counter-metrics — compute cost per generation, trust and safety, creator health
+- [ ] 10C.6 Metric diagnosis — a metric moved: data issue, mix shift, external cause or real change
+
+### 10D: Product Sense & Cases
+- [ ] 10D.1 The product case framework — clarify, structure, hypothesise, measure, recommend
+- [ ] 10D.2 Opportunity sizing — funnel maths and the assumptions that matter
+- [ ] 10D.3 Evaluating a feature end to end — goal, metrics, experiment, decision, follow-up
+- [ ] 10D.4 Monetization — usage-limited free tiers, conversion, pricing tests, churn
+- [ ] 10D.5 Mobile specifics — app stores, release cadence, attribution, iOS vs Android differences
+- [ ] 10D.6 Communicating a recommendation — answer first, confidence, what would change your mind
+
+## Module 11: Your Story
+
+The rounds where the material is your own work: project deep dives, behavioural and leadership questions, and a
+presentation. The stories themselves are private and kept in the progress repository, not here.
+
+- [ ] 11.1 Project deep dives — scope, your decisions, alternatives rejected, impact with numbers, what you would redo
+- [ ] 11.2 Behavioural stories — the STAR structure, a story bank mapped to competencies, staff-level scope
+- [ ] 11.3 Leadership — influence without authority, setting direction, raising the bar, disagreeing with leaders
+- [ ] 11.4 The project presentation — choosing the project, a 20-minute arc, handling questions
+
 ## Breakscale Challenges Progress
 
 - [ ] Challenge 1: Hold the line (p99 < 200ms)
