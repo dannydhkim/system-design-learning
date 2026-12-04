@@ -4,7 +4,7 @@
 // tools/check-sw.mjs, and `node tools/check-sw.mjs --write` rewrites them after any file changes. A new VERSION is
 // what makes installed copies pick up a deploy: the browser sees sw.js changed, downloads the new files into a fresh
 // cache, and the page offers a reload (js/app.js). Progress is not stored here; it lives in localStorage.
-const VERSION = '668d04f9b9e0';
+const VERSION = '38589397265d';
 const FILES = [
   './',
   'js/data/meta.js',
@@ -41,6 +41,7 @@ const FILES = [
   'js/judge.js',
   'js/hld.js',
   'js/rig.js',
+  'js/lesson.js',
   'js/labs.js',
   'js/riglab.js',
   'js/game.js',

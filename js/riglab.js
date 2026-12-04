@@ -23,7 +23,7 @@
     var st = ctx.topicId && !ctx.replay ? SD.topicState(ctx.topicId) : null;
     if (ctx.resume) { mi = ctx.resume.mi; s = ctx.resume.s; paid = ctx.resume.paid; sit = ctx.resume.sit; }   // redrawn after a resize
     else if (st && st.rigPaid > 0 && st.rigPaid < rig.missions.length) { for (var k = 0; k < st.rigPaid; k++) paid[k] = 1; mi = resumed = st.rigPaid; }
-    var mission = h('div', { class: 'mission' }), controls = h('div', { class: 'controls' }), hud = h('div', { class: 'lt-hud' });
+    var lastRun = null, mission = h('div', { class: 'mission' }), controls = h('div', { class: 'controls' }), hud = h('div', { class: 'lt-hud' });
     var charts = h('div', { class: 'rigcharts' }), out = h('div', { role: 'status' });
     var canvas = svg('svg', { class: 'diagram rig', role: 'img' }), gE = svg('g', {}), gN = svg('g', {});
     canvas.appendChild(gE); canvas.appendChild(gN);
@@ -180,7 +180,7 @@
     /* ---------- missions ---------- */
     function setMission() {
       var m = rig.missions[mi];
-      clear(mission); clear(out); clear(hud); drawCharts(null);
+      clear(mission); clear(out); clear(hud); drawCharts(null); lastRun = null;
       if (free()) {
         mission.appendChild(h('div', { class: 'fb good' }, h('b', {}, '✓ All missions complete. '), 'Every control is unlocked. Try to break it, and predict the result before each run.'));
         // Each mission put the system in a situation (which fault, which traffic). Free play can use any of them.
@@ -196,7 +196,8 @@
         }))));
       } else {
         assign(s, m.start);
-        mission.appendChild(h('div', { class: 'label' }, 'Mission ' + (mi + 1) + ' of ' + rig.missions.length));
+        mission.appendChild(h('div', { class: 'mhead' }, h('div', { class: 'label' }, 'Mission ' + (mi + 1) + ' of ' + rig.missions.length),
+          rig.missions.length > 1 ? SD.stepStrip({ n: rig.missions.length, cur: mi, from: mi ? (mi - 1) / (rig.missions.length - 1) : null, small: true, name: 'Missions' }) : null));
         if (resumed && mi === resumed) mission.appendChild(h('p', { class: 'muted' }, 'Picked up where you left off: ' + (resumed > 1 ? 'missions 1–' + resumed + ' are' : 'mission 1 is') + ' already passed. ',
           h('button', { class: 'btn mini', onclick: function () { resumed = 0; mi = 0; setMission(); runBtn.focus(); } }, 'Start again from mission 1')));
         mission.appendChild(h('p', {}, m.text));
@@ -242,7 +243,9 @@
       hud.appendChild(h('div', { class: 'lt-phase' }, h('span', {}, 'Measured'), h('div', { class: 'track' }, (function () { var f = h('div', { class: 'fill' }); f.style.width = '100%'; return f; })())));
       var tiles = [tile('Answered', rate(m.good) + ' /s of ' + rate(m.offered)), tile('Lost', pc(m.loss), m.loss > 1 ? 'bad' : 'good'), tile('Slowest 1 in 100 (p99)', m.p99 == null ? 'nothing answered' : Math.round(m.p99) + ' ms')];
       (rig.tiles ? rig.tiles(m, used) : []).forEach(function (t) { tiles.push(tile(t[0], t[1], t[2])); });
-      hud.appendChild(h('div', { class: 'readout lt-tiles' }, tiles));
+      var tbox = h('div', { class: 'readout lt-tiles' }, tiles);
+      hud.appendChild(tbox);
+      lastRun = SD.markChanged(tbox, lastRun);   // the results that moved since the last run glow briefly
       setBusy(false); syncControls();
       verdict(m, used);
     }
@@ -306,7 +309,8 @@
     function show() {
       clear(el);
       var part = spec.parts[i], body = h('div', {}), foot = h('div', {});
-      el.appendChild(h('div', { class: 'qcount' }, 'Part ' + (i + 1) + ' of ' + n + ' · ' + L.NAMES[part.type]));
+      el.appendChild(h('div', { class: 'mhead' }, h('div', { class: 'qcount' }, 'Part ' + (i + 1) + ' of ' + n + ' · ' + L.NAMES[part.type]),
+        n > 1 ? SD.stepStrip({ n: n, cur: i, small: true, name: 'Parts', done: function (k) { return !!done[k] && k !== i; } }) : null));
       if (resumed && i === resumed) el.appendChild(h('p', { class: 'muted' }, 'Picked up where you left off: part' + (resumed > 1 ? 's 1–' + resumed + ' are' : ' 1 is') + ' already done. ',
         h('button', { class: 'btn mini', onclick: function () { resumed = 0; i = 0; done = []; show(); } }, 'Start again from part 1')));
       el.appendChild(body); el.appendChild(foot);
