@@ -92,10 +92,24 @@ SD.deep["0A.3"] = [
   ]
  ],
  [
+  "A cache needs to hold the working set: the items requested often enough that keeping them in memory pays. AWS's ElastiCache guide gives the general method: take the size of the items you want to cache and multiply it by the number you want to keep at the same time, measuring item size by serialising a real one. Then add three things the raw product leaves out. The store spends memory on each key and on its own bookkeeping, so add a margin, say 30 to 50%, as a stated assumption. A Redis-style node that snapshots or syncs a replica needs spare memory for the writes made meanwhile; the same guide says that in the worst case you need twice the memory of the data alone. And each replica holds a full copy, which doubles the total but not the size of one node.\n\nThe hot set is usually much smaller than the dataset. A shop with 50 million product pages may see most traffic land on 2 million of them; at 5 KB each that is 10 GB, against 250 GB for everything. Ask which items are hot (today's active users, this week's posts) before multiplying.\n\nThen compare with a node. Hello Interview's numbers table treats a cache as memory-bound at up to about 1 TB. Ten gigabytes is one node and a replica; 3 TB means sharding the cache or caching less. A result that says the problem is smaller than you feared is as useful as one that says it is bigger, because it keeps a box off the diagram.",
+  [
+   "aws-elasticache-node-size",
+   "hi-core-concepts"
+  ]
+ ],
+ [
   "A number alone decides nothing. Hello Interview describes the failure: candidates calculate storage, daily users and QPS, conclude \"ok, so it's a lot\", and the interviewer learns only that they can do arithmetic.\n\nThe fix is to finish every estimate with a comparison against what one machine can do, then the design consequence. The thresholds this topic uses come from Hello Interview's Core Concepts page: a well-tuned database server handles tens of thousands of queries a second, and a single Redis instance handles hundreds of thousands of operations a second. So 12k read QPS sits inside one database's range, and the only reason to add a replica is availability. 120k is past it, so reads must be spread over replicas or absorbed by a cache. The same page gives a storage-and-writes example: at 10K writes per second and 100 GB of data, you do not need sharding yet.\n\nThe sentence has a fixed shape: \"X is below (or above) what one Y handles, so I will (or will not) add Z.\" If you cannot finish the sentence, the estimate was not worth doing, which is the test for whether to estimate at all.",
   [
    "hi-delivery",
    "hi-core-concepts"
+  ]
+ ],
+ [
+  "Here is one product carried through every step, with the decision each number drives. A news app: 20 million daily users, 50 page views each.\n\nRequests: 1 billion views a day ÷ 86,400 ≈ 11,600 a second, call it 12k. Peak: assume 3× for the morning and evening rush, about 35k. Servers: the per-server figure should come from a load test, not a guess; say one server handles 2,000 page requests a second and you run it at 70% at peak, so 1,400 each. 35,000 ÷ 1,400 = 25, plus one spare so that a failure or a deploy still leaves enough: 26.\n\nStorage: 5 million comments a day at 1 KB is 5 GB a day, about 1.8 TB a year, and 5.5 TB with three replicas. A small database cluster holds years of it. Images are 100,000 a day at 500 KB: 50 GB a day, 18 TB a year, which goes to object storage, not the database.\n\nEgress: each view loads 200 KB of images, so 200 TB leaves every day. ÷ 86,400 is 2.3 GB/s, and × 8 is about 19 Gbit/s on average and 55 at peak. That is the biggest number in the chain, and it means a CDN.\n\nCache: precomputed feeds of 200 article IDs at 8 bytes for 20 million users is 32 GB, plus about 2 GB of hot rendered articles. With overhead and room for snapshots, that is two shards on 64 GB nodes, each with a replica.\n\nEvery line ends in a design choice: a server count, a store, a CDN, a shard count. That is what ByteByteGo's list of standard estimates (QPS, peak, storage, cache, servers) is for.",
+  [
+   "bbg-estimation",
+   "aws-elasticache-node-size"
   ]
  ]
 ];
@@ -197,7 +211,7 @@ SD.deep["0B.1"] = [
   ]
  ],
  [
-  "A version number is a promise about what will not change. Google's API guidelines spell it out. Within one major version you may add things (new methods, new fields), but you must not remove or rename existing ones, or add a new required field to an existing request, because old clients must keep working against newer servers. Anything that breaks that promise needs a new major version, which Google puts as the first part of the URL path: v1, v2, never v1.1. Old and new versions run side by side for a transition period, and the old one gets a well-communicated deprecation period before shutdown.\n\nWhy 'from day one': the guidelines assume consumers you do not control, updating whenever they choose. An app released today may call your URLs for years. If those URLs carry no version, there is no clean place to put the breaking change later; with /v1/ already in every client, /v2/ can simply appear next to it.\n\nMost evolution should therefore be additive and need no version bump. One trap from the same guide: adding pagination to an endpoint that used to return everything is a breaking change, because old clients will assume the first page is the complete list.",
+  "A version number is a promise about what will not change. Google's API guidelines spell it out. Within one major version you may add things (new methods, new fields), but you must not remove or rename existing ones, or add a new required field to an existing request, because old clients must keep working against newer servers. Anything that breaks that promise needs a new major version, which Google puts as the first part of the URL path: v1, v2, never v1.1. Old and new versions run side by side for a transition period, and the old one gets a well-communicated deprecation period before shutdown.\n\nWhy 'from day one': the guidelines assume consumers you do not control, updating whenever they choose. An app released today may call your URLs for years. If those URLs carry no version, there is no clean place to put the breaking change later; with /v1/ already in every client, /v2/ can simply appear next to it.\n\nMost evolution should therefore be additive and need no version bump. One trap from the same guide: adding pagination to an endpoint that used to return everything is a breaking change, because old clients will assume the first page is the complete list. Mobile apps make this concrete: you cannot force every phone to update, so last year's build may still read a field you want to rename. Add the new field, keep the old one, log which fields each client version still reads, and remove the old one only when that usage is close to zero.",
   [
    "google-aip-185",
    "google-aip-180"
@@ -279,6 +293,13 @@ SD.deep["0B.3"] = [
 ];
 SD.deep["0B.4"] = [
  [
+  "HTTP is request and response, and the client starts every exchange; phones and home networks also block connections coming in. So the simplest way to hear about news is to keep asking. Short polling costs a fixed rate however quiet things are: 2 million clients asking every 5 s is 400,000 requests a second. If a typical user gets something new every two minutes, only 1 poll in 24 finds anything, so about 96% of that traffic is empty. Halving the delay to 2.5 s doubles the load to 800,000. RFC 6202 puts it plainly: continual polling forces a request/response round trip when no data is available. Uber's push-platform write-up says that at one point 80% of the requests to its API gateway were polling calls.\n\nLong polling changes one thing: the server holds the request until an update is available or a timeout passes, and the client asks again at once. Idle clients now cost one request per timeout (2 million every 30 s is about 67,000 a second), and news arrives within one network trip. The costs are a held connection per client, full HTTP headers on every message, and messages that arrive between one response and the next request, which the server must buffer.\n\nThe four side by side. Short polling: delay up to the interval; right for slow-changing status such as a build or a delivery tracker. Long polling: near-instant, server to client, works through any HTTP proxy; the fallback. SSE: near-instant, server to client, plain HTTP. WebSocket: near-instant, both ways, needs upgrade-aware infrastructure.",
+  [
+   "rfc6202",
+   "uber-push-platform"
+  ]
+ ],
+ [
   "A WebSocket begins as an ordinary HTTP request so that it can use the same ports and proxies as web traffic; the RFC says it is designed to work over ports 80 and 443 and to support HTTP proxies. The client sends GET /chat with two extra headers, Upgrade: websocket and Connection: Upgrade. If the server agrees it answers 101 Switching Protocols. Any other status means the handshake did not complete and you are still talking plain HTTP.\n\nAfter the 101 the same TCP connection stops carrying HTTP. Either side can now send whenever it likes. Messages travel as frames: text, binary, and control frames such as Close, Ping and Pong. A Ping must be answered with a Pong, which gives you a keepalive.\n\nHTTP/2 multiplexes many streams on one connection, so switching the whole connection to another protocol makes no sense; RFC 8441 instead opens a tunnel on a single HTTP/2 stream, alongside the connection's ordinary requests.\n\nWhere it bites: every proxy and load balancer on the path must understand the upgrade and tolerate a connection that stays open for hours, and that connection is tied to one specific server.",
   [
    "rfc6455",
@@ -311,6 +332,15 @@ SD.deep["0B.4"] = [
   "Backpressure is what happens when the sender produces faster than the receiver can take. The bytes do not disappear; they queue in the sender's memory, one queue per connection.\n\nWork an example. A price ticker sends 100 updates per second of 200 bytes each: 20 KB/s. A phone on a poor network drains only 5 KB/s. The backlog for that one client grows by 15 KB every second, which is 15 × 3,600 = 54 MB after an hour. With 10,000 such clients the server is holding 540 GB of messages nobody will read in time, and it falls over for everyone.\n\nSo each connection gets a bounded buffer, and you choose what happens when it fills. Drop: discard messages, fine for a typing indicator. Coalesce: keep only the newest value per key, right for prices or presence. Disconnect: close the slow client and let it reconnect and resume from its last ID, the choice when every message matters, as in chat.\n\nThe receiving side has the same problem. MDN warns that the browser WebSocket API has no way to apply backpressure, so messages arriving faster than the page can process them fill the device's memory or pin the CPU.",
   [
    "mdn-websocket"
+  ]
+ ],
+ [
+  "Presence is soft state, and nobody minds if a green dot is a few seconds late, so it can be cheap. The fast signal is the connection itself: when a socket opens the user is online, and a clean close takes them offline at once. The trouble is a phone that drives into a tunnel: no close ever arrives and the socket stays half open. Heartbeats cover that case. Uber's push protocol had the server send a one-byte heartbeat every 4 seconds, and a client that saw nothing for 7 seconds treated the connection as broken. For presence, each heartbeat can reset a key in a store such as Redis, whose EXPIRE deletes the key once its timeout passes, so silence turns into offline with no clean-up job. Size it: 10 million online users beating every 30 s is about 330,000 writes a second, which is a sharded in-memory store, not a database. Slack keeps presence in in-memory Presence Servers, with users hashed across them.\n\nFan-out is the larger cost. A user with 500 contacts coming online should not trigger 500 pushes; Slack's clients receive presence notifications only for the users visible on screen.\n\nOffline delivery rests on one rule: store the message, then try to deliver it. The live push is an optimisation and the store is the truth. A client that reconnects asks for everything after its last-seen ID, as in the reconnection idea above. A phone with no socket gets a mobile push through APNs or FCM, which is best effort, so the push only wakes the app and the app then reads from the store. Topic 6.7 follows WhatsApp through the same design.",
+  [
+   "uber-push-platform",
+   "redis-expire",
+   "slack-real-time-messaging",
+   "apns-sending"
   ]
  ]
 ];
@@ -586,10 +616,14 @@ SD.deep["0D.2"] = [
   ]
  ],
  [
-  "Blast radius is set by what is shared. If every request passes through one pool, one deployment or one database, a fault there reaches everyone. You shrink it by making the shared thing smaller.\n\nCells do this at the level of the whole workload. AWS describes a cell-based architecture as multiple isolated instances of the workload, each independent, sharing no state with the others and serving a subset of requests, with a thin router in front. Its arithmetic: with 10 cells, a failure in one, such as a bad software update, leaves 90% of requests unaffected.\n\nBulkheads do it inside one process. Microsoft's example: a consumer calls several services through one connection pool; one service stops responding, the pool fills with waiting calls, and the consumer can no longer call the healthy services either. Give each downstream service its own pool and only that pool is exhausted. The name comes from a ship's hull, where only the damaged section floods.\n\nThe trade-off interviewers want: isolation costs capacity and operations, since each cell or pool needs its own headroom, and the cell router itself becomes something that must stay simple.",
+  "Blast radius is set by what is shared. If every request passes through one pool, one deployment or one database, a fault there reaches everyone. You shrink it by making the shared thing smaller.\n\nCells do this at the level of the whole workload. AWS describes a cell-based architecture as multiple isolated instances of the workload, each independent, sharing no state with the others and serving a subset of requests, with a thin router in front. Its arithmetic: with 10 cells, a failure in one, such as a bad software update, leaves 90% of requests unaffected.\n\nBulkheads do it inside one process. Microsoft's example: a consumer calls several services through one connection pool; one service stops responding, the pool fills with waiting calls, and the consumer can no longer call the healthy services either. Give each downstream service its own pool and only that pool is exhausted. The name comes from a ship's hull, where only the damaged section floods.\n\nThe trade-off interviewers want: isolation costs capacity and operations, since each cell or pool needs its own headroom, and the cell router itself becomes something that must stay simple.\n\nThe widest blast radius usually comes from your own change. One release or config push reaches every copy at once, a correlated failure that redundancy cannot absorb, and Google's SRE book finds roughly 70% of outages are due to changes in a live system. So stage them. Google's workbook defines canarying as a partial and time-limited deployment of a change and its evaluation; AWS starts each production wave with a one-box stage, deploys to one Availability Zone at a time, and rolls back automatically when an alarm fires. Kill switches let operators turn a non-vital feature off without a deploy.",
   [
    "aws-wa-cell-based",
-   "azure-bulkhead"
+   "azure-bulkhead",
+   "sre-introduction",
+   "sre-canarying",
+   "aws-bl-safe-deployments",
+   "fowler-feature-toggles"
   ]
  ],
  [
@@ -598,6 +632,14 @@ SD.deep["0D.2"] = [
    "hi-networking",
    "aws-rds-read-replicas",
    "aws-bl-health-checks"
+  ]
+ ],
+ [
+  "Availability arithmetic has two rules. In series, where every part must work, multiply availabilities: AWS's resilience whitepaper puts a workload's theoretical maximum at the product of the availability of all its dependencies, the software included. Four parts at 99.95% each give about 99.8%, roughly 17.5 hours of downtime a year against 4.4 hours for one part. In parallel, where any copy will do, multiply the chances of failure: two copies each down 1% of the time are both down 0.01% of the time, so 99% becomes 99.99%.\n\nThe parallel rule assumes the copies fail independently, and real copies share more than it seems: a building's power, a rack switch, the same kernel, the same config push. The whitepaper makes the point for zones: an entire Availability Zone worth of instances can fail together, so the unit of failure is the zone, not the machine. Hence failure domains. Put copies on different racks, then in different zones, which AWS describes as physically separated to protect from correlated impact. Two or three zones in one region is the normal first step; a second region (topic 4.4) costs far more and answers region-wide failure or distant users.\n\nA spread is worthless if the survivors cannot carry the load. AWS's static-stability pattern buys that capacity in advance: across three zones it overprovisions by 50%, so losing a zone needs no new servers in the middle of the incident. Size for peak with one domain gone, and test it, because a spare that has never taken full load is a guess.",
+  [
+   "aws-wp-availability-dependencies",
+   "aws-wp-availability-redundancy",
+   "aws-bl-static-stability"
   ]
  ],
  [
@@ -722,6 +764,24 @@ SD.deep["0D.5"] = [
   [
    "sre-monitoring",
    "prometheus-histograms"
+  ]
+ ],
+ [
+  "Metrics are aggregates. They can tell you that p99 on the order-history page has risen to 1.6 s, and perhaps which service reports it, but not what one slow request did. A trace can. When a request reaches the edge it gets a trace ID, and each service it touches records a span: one operation with a start, a duration and the ID of the span that called it. OpenTelemetry calls spans the building blocks of traces. The IDs travel between processes in a header. The W3C Trace Context standard defines it, traceparent, because traces collected by different vendors cannot otherwise be joined, and OpenTelemetry's default propagator uses it.\n\nDrawn as a waterfall, the spans show the critical path. Say the slow trace has auth at 12 ms and the orders query at 40 ms, but 1.35 s inside one call from orders to the address service: about 84% of the request. Searching the logs for that trace ID shows the address service waiting for a free database connection and then retrying. Metrics detected, the trace localised, the logs explained. That last step works only if logs are structured, with fields a machine can filter on, and carry the trace ID; OpenTelemetry's SDKs attach it for you.\n\nThe catch is cost. A span per hop per request multiplies telemetry volume, so you sample. Head sampling decides at the start, which is cheap but blind to how the request will end. Tail sampling decides after seeing most of the trace, so it can always keep errors and slow traces, at the price of buffering spans and running a harder pipeline.",
+  [
+   "otel-traces",
+   "w3c-trace-context",
+   "otel-context-propagation",
+   "otel-logs",
+   "otel-sampling"
+  ]
+ ],
+ [
+  "During an outage the instinct is to debug. Google's SRE book says to ignore it: make the system work as well as it can under the circumstances, and stop the bleeding first. The reason is that users are hurt for the time to detect plus the time to mitigate, and undoing a change takes minutes while finding a root cause can take hours. So the first moves are reversible ones: roll back the last deploy, switch the feature flag off, move traffic away from the bad zone, shed load.\n\nWhich one to try comes from asking what changed. The same book finds that roughly 70% of outages are due to changes in a live system, and calls recent changes a productive place to start. Make the answer visible: draw deploy, config and flag-change markers on the dashboards, so an error spike that starts two minutes after a config push is obvious at a glance. Track how long detection and mitigation took; the book names mean time to repair as the measure that matters most for the response.\n\nAfterwards comes the post-mortem, which the book defines as a written record of an incident, its impact, the actions taken to mitigate or resolve it, the root causes and the follow-up actions. Blameless means it looks for contributing causes without indicting anyone, so people keep escalating problems instead of hiding them. The productive question is how the system let the mistake through: why the config push skipped a canary (topic 5.4 does this for models), why no alert fired sooner. Follow-ups with owners turn the write-up into fixes.",
+  [
+   "sre-effective-troubleshooting",
+   "sre-introduction",
+   "sre-postmortem-culture"
   ]
  ]
 ];

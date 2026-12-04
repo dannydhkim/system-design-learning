@@ -76,13 +76,16 @@ The structure every system design answer should follow. Practice this on every c
 - [ ] 3.6 Saga pattern — distributed transactions without 2PC
 - [ ] 3.7 Batch processing — MapReduce, Spark, Lambda/Kappa architecture, backfill
 
-## Module 4: Scaling Patterns
+## Module 4: Scaling & Security
 
 - [ ] 4.1 Horizontal vs vertical scaling
 - [ ] 4.2 Autoscaling — reactive vs predictive, cold start
 - [ ] 4.3 CDN and edge — what to cache where
 - [ ] 4.4 Multi-region — failover, latency, data replication
 - [ ] 4.5 Microservices — when to split, service mesh, sidecar
+- [ ] 4.6 Authentication — password storage, sessions and tokens, MFA and passkeys
+- [ ] 4.7 Authorization — object-level checks, RBAC/ReBAC, least privilege, confused deputy
+- [ ] 4.8 Encryption & secrets — TLS and mTLS, at rest, envelope keys, secrets managers, E2EE
 
 ## Module 5: ML System Design (Primary Focus)
 

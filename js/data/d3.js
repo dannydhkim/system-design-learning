@@ -43,6 +43,13 @@ SD.deep["3.1"] = [
   ]
  ],
  [
+  "A queue changes when work happens, not how much work can happen. Put numbers on it. Workers process 1,000 jobs a second. A sale sends 5,000 a second for 2 minutes, 4,000 a second more than the workers can take, so the backlog reaches 4,000 × 120 = 480,000 jobs. The web tier barely notices, since enqueuing is cheap: it accepts each order and answers at once. When the spike ends and arrivals fall back to 600 a second, workers drain the backlog with their spare 400 a second, which takes 480,000 ÷ 400 = 1,200 s, 20 minutes. Azure's Queue-Based Load Leveling pattern describes exactly this: the queue lets the service handle messages at its own pace even when many tasks send requests at once. Many workers pulling from one queue, each message going to one of them, is the competing consumers pattern, and adding workers raises the drain rate.\n\nIt works only because the average arrival rate is below the drain rate. Azure states the limit plainly: if the average producer rate exceeds the consumer rate, the queue keeps growing and latency increases. A queue in front of a service that is too small for its normal load just turns errors into a delay that grows until messages pass their retention period or their results are useless. So watch depth and the age of the oldest message, scale consumers only as far as the downstream can take (Azure warns that unbounded autoscaling moves the overload onto the next dependency), and when that is not enough, refuse work at the producer with a 'try later' (topic 1.10).",
+  [
+   "azure-queue-load-leveling",
+   "azure-competing-consumers"
+  ]
+ ],
+ [
   "CPU is the wrong signal because a queue worker's distress often does not show in CPU: workers waiting on a slow database sit nearly idle while the queue grows. Raw queue length is also wrong; AWS's objection is that it ignores how many instances are already working, so it adds more than needed while the queue drains.\n\nBacklog per instance fixes both. AWS's example: 10 instances and 1,500 visible messages is 150 per instance. With 0.1 s per message and 10 s of acceptable latency the target is 10 ÷ 0.1 = 100, so the group grows by five, to 15 instances, and 1,500 ÷ 15 = 100. The logic is that a message at the back of a 100-deep line waits 100 × 0.1 s = 10 s.\n\nWhy backlogs deserve this care: AWS's builders point out that after an hour-long outage a system needs double its capacity for another hour to catch up, since new messages keep arriving. One catch with the age-of-oldest-message alarm: on a standard queue with a redrive policy whose maxReceiveCount is above 3, a message received three times without being deleted moves to the back, and the metric then reports the next message's age.",
   [
    "aws-asg-sqs-scaling",
@@ -139,6 +146,12 @@ SD.deep["3.3"] = [
   [
    "gcp-pubsub-push",
    "gcp-pubsub-ordering"
+  ]
+ ],
+ [
+  "Pub/sub's strength, that the publisher does not know who listens, is also its main cost. With direct calls, the checkout code reads as a list: charge, reserve, email. With events, checkout publishes OrderPlaced and the rest happens in services that each react to something. Fowler warns that such a flow can be hard to see because it is not explicit in any program text, which makes it hard to debug and modify. 'Where is my order?' becomes a search across several consumers' logs.\n\nThree habits keep it manageable. Put a correlation ID (the order ID, or a trace ID) in every event and every log line, and carry the tracing context through the broker so one request can be followed end to end. Name events as facts in the past tense (OrderPlaced, not SendEmail), so the publisher states what happened rather than commanding anyone. Keep a list of which services consume which topics, because the code no longer tells you.\n\nThe other cost is consistency. Subscribers act later, so for a while the order exists but the search index and the email do not. That is fine for side effects. It is not fine for steps that decide whether the order may happen at all, such as reserving stock or screening for fraud: those must finish before the customer is told yes, either as synchronous calls or as saga steps with compensations (topic 3.6).",
+  [
+   "fowler-event-driven"
   ]
  ]
 ];
@@ -244,15 +257,18 @@ SD.deep["3.6"] = [
   ]
  ],
  [
-  "Azure's saga guidance sorts steps into three kinds. Compensable steps can be undone by another transaction with the opposite effect. The pivot is the point of no return: once it succeeds, compensable transactions are no longer relevant and all subsequent actions must be completed. Retryable steps follow the pivot; they are idempotent, so they can be repeated until the saga reaches its final state.\n\nSo a saga has two halves with opposite failure handling. Before the pivot, failure means go backwards (compensate). After it, failure means keep going forwards (retry). There is no going back after the pivot, which is why nothing after it may be able to fail for a business reason; it may only fail temporarily.\n\nWorked example, checkout: create order PENDING (compensable: reject it), reserve stock (compensable: release it), charge card (pivot), schedule shipping and send confirmation (retryable). A declined card is still before the point of no return, so stock is released. But suppose you put \"verify delivery address\" after the charge. If it fails, the money is already taken and your only move is a refund, which is a visible, costly compensation. Moving the address check before the charge removes the problem. In an interview, name your pivot and explain why every check that can say \"no\" sits before it.",
+  "Azure's saga guidance sorts steps into three kinds. Compensable steps can be undone by another transaction with the opposite effect. The pivot is the point of no return: once it succeeds, compensable transactions are no longer relevant and all subsequent actions must be completed. Retryable steps follow the pivot; they are idempotent, so they can be repeated until the saga reaches its final state.\n\nSo a saga has two halves with opposite failure handling. Before the pivot, failure means go backwards (compensate). After it, failure means keep going forwards (retry). There is no going back after the pivot, which is why nothing after it may be able to fail for a business reason; it may only fail temporarily.\n\nWorked example, checkout: create order PENDING (compensable: reject it), reserve stock (compensable: release it), charge card (pivot), schedule shipping and send confirmation (retryable). A declined card is still before the point of no return, so stock is released. But suppose you put \"verify delivery address\" after the charge. If it fails, the money is already taken and your only move is a refund, which is a visible, costly compensation. Moving the address check before the charge removes the problem. In an interview, name your pivot and explain why every check that can say \"no\" sits before it.\n\nA plainer rule applies inside the compensable part: fail early and cheaply. Put the steps most likely to say no, such as validating the request or checking stock, before the ones that are costly to undo, because a failure at step 2 needs one compensation and a failure at step 5 needs four. Azure's compensating transaction guidance states the far end of the same rule: design the workflow so that irreversible steps run only after all critical validations succeed.",
   [
-   "azure-saga"
+   "azure-saga",
+   "azure-compensating-transaction"
   ]
  ],
  [
-  "The difference is where the workflow lives. In choreography it lives nowhere in particular: Order emits OrderCreated, Inventory hears it and emits StockReserved, Payment hears that, and so on. Like dancers who each know their cue, there is no conductor. To answer \"what happens after payment fails?\" you must read every service's subscriptions. Azure's comparison lists the costs: the workflow gets confusing as steps are added, it is difficult to track which commands each participant responds to, there is a risk of cyclic dependency because participants consume each other's messages, and integration tests need every service running. The upside it lists is that no extra coordinating service is needed and there is no single point of failure.\n\nIn orchestration the workflow is one piece of code. Azure describes the orchestrator as telling participants which operation to perform, storing and interpreting the state of each task, and handling failure recovery with compensations. Services stay simpler because they only execute commands. The price: the orchestrator is a point of failure managing the complete workflow. If it forgets that saga 812 had reserved stock but not yet charged, nobody else knows to release it. So its state must be durable, written before each command is sent, which is the job workflow engines exist to do.",
+  "The difference is where the workflow lives. In choreography it lives nowhere in particular: Order emits OrderCreated, Inventory hears it and emits StockReserved, Payment hears that, and so on. Like dancers who each know their cue, there is no conductor. To answer \"what happens after payment fails?\" you must read every service's subscriptions. Azure's comparison lists the costs: the workflow gets confusing as steps are added, it is difficult to track which commands each participant responds to, there is a risk of cyclic dependency because participants consume each other's messages, and integration tests need every service running. The upside it lists is that no extra coordinating service is needed and there is no single point of failure.\n\nIn orchestration the workflow is one piece of code. Azure describes the orchestrator as telling participants which operation to perform, storing and interpreting the state of each task, and handling failure recovery with compensations. Services stay simpler because they only execute commands. The price: the orchestrator is a point of failure managing the complete workflow. If it forgets that saga 812 had reserved stock but not yet charged, nobody else knows to release it. So its state must be durable, written before each command is sent, which is the job workflow engines exist to do.\n\nIn practice the durable orchestrator is rarely written by hand. Workflow engines keep each run's progress for you. Temporal records an event history for every workflow and, after a crash, recreates the pre-failure state so the run continues where it left off. AWS Step Functions models the flow as a state machine with Retry and Catch on each step, and its Standard workflows run each step exactly once for up to a year. The saga logic becomes ordinary code or a state definition, and the engine supplies the part that must not lose state.",
   [
-   "azure-saga"
+   "azure-saga",
+   "temporal-workflows",
+   "aws-step-functions"
   ]
  ],
  [
@@ -266,6 +282,13 @@ SD.deep["3.6"] = [
   [
    "aws-saga-orchestration",
    "microservices-io-transactional-outbox",
+   "azure-compensating-transaction"
+  ]
+ ],
+ [
+  "Every remote step has three outcomes, not two: it succeeded, it failed, or you do not know. A timeout is the third. The participant may have committed and lost the reply, or the request may still be queued and commit a second later. Amazon's Builders' Library describes the same position for an API call that got no response: it is not clear whether the work happened. Azure adds that a step might not fail at once but get blocked.\n\nTreating the unknown as a failure is the classic mistake. The orchestrator calls the hotel service, times out, and runs the compensations at once: cancel the flight, release the car. If the hotel booking then commits, the customer holds a room for a trip that no longer exists, and nothing will undo it, because the saga believes the hotel step failed. Sending the hotel a cancel is no safer if it arrives before the booking it is meant to cancel.\n\nSo resolve the outcome first. Retry the step with the same idempotency key, which Amazon reuses on every retry so the participant does the work at most once and returns the original result, or ask the participant for the status of this saga's step. Azure's guidance is to treat a failing step as transient and retry it, and to stop and compensate only when it fails repeatedly or cannot be recovered. In practice each step needs a key derived from the saga ID and the step, and each participant needs a way to answer 'did you do this?'. Idempotency (0B.6) and the payments case (6.6) apply the same rule.",
+  [
+   "aws-bl-idempotent-apis",
    "azure-compensating-transaction"
   ]
  ]

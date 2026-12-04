@@ -1084,7 +1084,7 @@
     }
   };
   L.sim = function (el, spec, ctx) {
-    var S = SIMS[spec.sim], state = {}, mi = 0, inputs = {}, free = false;
+    var S = SIMS[spec.sim], state = {}, mi = 0, inputs = {}, free = false, shown = null, barEls = [];
     S.params.forEach(function (p) { state[p.k] = p.val; });
     var mission = h('div', { class: 'mission' }), controls = h('div', { class: 'controls' }), read = h('div', { class: 'readout' }), bars = h('div', { class: 'bars' });
     el.appendChild(h('h3', { class: 'question' }, S.title));
@@ -1112,21 +1112,28 @@
         if (fixed) state[k] = m.fix[k]; else if (m.start && m.start[k] != null) state[k] = m.start[k];
         inputs[k].r.disabled = fixed;
       });
-      mission.appendChild(h('div', { class: 'label' }, 'Mission ' + (mi + 1) + ' of ' + S.missions.length));
+      mission.appendChild(h('div', { class: 'mhead' }, h('div', { class: 'label' }, 'Mission ' + (mi + 1) + ' of ' + S.missions.length),
+        S.missions.length > 1 ? SD.stepStrip({ n: S.missions.length, cur: mi, from: mi ? (mi - 1) / (S.missions.length - 1) : null, small: true, name: 'Missions' }) : null));
       mission.appendChild(h('p', {}, m.text));
     }
     function render(judge) {
       var m = S.calc(state);
       Object.keys(inputs).forEach(function (k) { var i = inputs[k]; i.r.value = state[k]; i.val.textContent = fmt(state[k]) + (i.p.unit ? ' ' + i.p.unit : ''); });
       clear(read); m.rows.forEach(function (r) { read.appendChild(h('div', { class: 'stat ' + (r[2] || '') }, h('span', {}, r[0]), h('b', {}, r[1]))); });
-      clear(bars);
+      // A tile that changed glows once the slider is released, so the effect of the move stands out.
+      if (judge || !shown) shown = SD.markChanged(read, judge ? shown : null);
+      // The bars are kept between renders so that their length eases to the new value instead of jumping.
       var max = Math.max.apply(null, m.bars.map(function (b) { return b[1]; })) || 1;
-      m.bars.forEach(function (b) { var f = h('div', { class: 'fill ' + b[2] }); f.style.width = Math.max(1, b[1] / max * 100) + '%'; bars.appendChild(h('div', { class: 'bar' }, h('span', {}, b[0]), h('div', { class: 'track' }, f), h('em', {}, fmt(b[1])))); });
+      if (barEls.length !== m.bars.length) {
+        clear(bars);
+        barEls = m.bars.map(function () { var x = { name: h('span', {}), fill: h('div', {}), val: h('em', {}) }; bars.appendChild(h('div', { class: 'bar' }, x.name, h('div', { class: 'track' }, x.fill), x.val)); return x; });
+      }
+      m.bars.forEach(function (b, k) { var x = barEls[k]; x.name.textContent = b[0]; x.fill.className = 'fill ' + b[2]; x.fill.style.width = Math.max(1, b[1] / max * 100) + '%'; x.val.textContent = fmt(b[1]); });
       var cur = S.missions[mi];
       if (judge && !free && cur && !mission.querySelector('.fb') && cur.check(state, m)) {
         SD.hit(true, ctx.topicId); SD.award(xp(ctx, 12));
         mission.appendChild(h('div', { class: 'fb good' }, h('b', {}, '✓ '), cur.win));
-        mission.appendChild(h('button', { class: 'btn primary', onclick: function () { mi++; setMission(); render(false); if (mi >= S.missions.length) ctx.onDone(1); } }, mi + 1 < S.missions.length ? 'Next mission →' : 'Finish'));
+        mission.appendChild(h('button', { class: 'btn primary', onclick: function () { mi++; setMission(); render(false); shown = SD.markChanged(read, null); if (mi >= S.missions.length) ctx.onDone(1); } }, mi + 1 < S.missions.length ? 'Next mission →' : 'Finish'));
         Object.keys(inputs).forEach(function (k) { inputs[k].r.disabled = true; });
       }
     }
