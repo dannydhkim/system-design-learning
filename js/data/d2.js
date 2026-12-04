@@ -30,10 +30,33 @@ SD.deep["2.1"] = [
 ];
 SD.deep["2.2"] = [
  [
-  "Picture the index as a tree of fixed-size pages. PostgreSQL's documentation describes it as a multi-level structure in which internal pages point down to the next level and leaf pages hold entries pointing at table rows; typically over 99% of pages are leaves. A lookup walks from the root to one leaf, so its cost is the height of the tree. Illustrative arithmetic: if a page held 200 entries, three levels would reach 200 × 200 × 200 = 8 million keys and four levels 1.6 billion. That is why read latency is predictable, and because the leaves are in sorted order the same structure answers equality, ranges and ORDER BY.\n\nWrites pay for that order. A new key has to go into the one leaf where it belongs, so keys arriving in random order touch pages scattered all over the index (the random I/O). When the target leaf is full, a page split moves part of its entries to a new page and adds a pointer in the parent, which can split in turn.\n\nWhere it bites: every extra index on a table is another tree that each insert must update.",
+  "Picture the index as a tree of fixed-size pages. PostgreSQL's documentation describes it as a multi-level structure in which internal pages point down to the next level and leaf pages hold entries pointing at table rows; typically over 99% of pages are leaves. A lookup walks from the root to one leaf, so its cost is the height of the tree. Illustrative arithmetic: if a page held 200 entries, three levels would reach 200 × 200 × 200 = 8 million keys and four levels 1.6 billion. That is why read latency is predictable, and because the leaves are in sorted order the same structure answers equality, ranges and ORDER BY.\n\nWrites pay for that order. A new key has to go into the one leaf where it belongs, so keys arriving in random order dirty pages scattered all over the index (the random I/O). The commit does not wait for those pages: it only appends to the write-ahead log, and the pages are written back later (the durability idea below). When the target leaf is full, a page split moves part of its entries to a new page and adds a pointer in the parent, which can split in turn.\n\nWhere it bites: every extra index on a table is another tree that each insert must update.",
   [
    "pg-btree",
-   "pg-indexes-types"
+   "pg-indexes-types",
+   "pg-wal-intro"
+  ]
+ ],
+ [
+  "An index helps only when the query's conditions match the order it is sorted in. A composite index on (country, city) is sorted by country, then by city within each country. It narrows country = ? and country = ? AND city = ?, but not city alone, whose entries are spread through the whole index. PostgreSQL states the exact rule for B-trees: equality constraints on the leading columns, plus an inequality on the first column without an equality, limit the part of the index that is scanned; conditions on later columns are only checked along the way. So for tenant_id = ? AND status = ? AND created_at > ?, the order (tenant_id, status, created_at) reads one narrow slice, while (created_at, tenant_id, status) walks every tenant's rows in the date range. The good order also hands back rows already sorted for ORDER BY created_at LIMIT 20. Recent PostgreSQL versions can sometimes skip-scan past an unconstrained leading column, but do not design around it.\n\nThree things quietly defeat an index. A function on the column: lower(email) = ? cannot use an index on email, but an index on lower(email) can, at the price of computing it on every insert. A leading wildcard: LIKE 'ann%' can use a B-tree, LIKE '%@gmail.com' cannot, which makes it a job for a trigram or search index. A common value: PostgreSQL notes that a query for a value found in more than a few percent of rows will not use the index anyway, because one sequential read beats a huge number of random page visits; a partial index can cover just the rare, hot slice, such as pending orders.\n\nA covering index holds every column the query needs (PostgreSQL's INCLUDE), so an index-only scan never visits the table; the price is a bigger index. Then verify rather than guess: EXPLAIN shows the plan the planner chose, and EXPLAIN ANALYZE runs it and reports real row counts and times. It really executes the statement, so wrap an UPDATE in BEGIN and ROLLBACK.",
+  [
+   "pg-indexes-multicolumn",
+   "pg-indexes-expressional",
+   "pg-indexes-types",
+   "pg-indexes-partial",
+   "pg-index-only-scans",
+   "pg-using-explain"
+  ]
+ ],
+ [
+  "Memory is fast and lost in a crash; disk survives, but forcing data onto it with fsync is slow. 'Committed' has to mean 'survives a crash', yet flushing a whole 8 KB page to a random spot for every 100-byte change would make each commit a slow random write. The write-ahead log is the way out. PostgreSQL's rule: changes to data files may be written only after the log records describing them have been flushed to permanent storage. A commit appends a compact record and fsyncs the log; the changed pages stay in memory and are written back later. After a crash the log is replayed (redo) to rebuild whatever the pages missed. The log is written sequentially, which is why syncing it costs much less than flushing pages, and when many small transactions commit together one fsync can cover them all. That is group commit: more throughput at no cost in safety.\n\nThe durability dial is acknowledging before the fsync. PostgreSQL with synchronous_commit off may lose recent commits in a crash, though the database stays consistent, as if they had aborted. MySQL with innodb_flush_log_at_trx_commit = 0 flushes about once a second. Redis's default, appendfsync everysec, may lose one second of data. In an interview, name the setting and what a power cut can lose.\n\nTwo more pieces. A crash halfway through writing a page leaves a torn page, half old and half new, which a row-level log record cannot repair: PostgreSQL logs full page images (full_page_writes), and InnoDB first writes pages to a doublewrite buffer. And the log cannot grow for ever. A checkpoint flushes every dirty page, after which older log can be recycled and recovery starts from the latest checkpoint. That flush is a burst of scattered writes, so PostgreSQL spreads it over the interval; when it cannot, you see periodic latency spikes. With heavy writes to scattered keys every page goes dirty, which is the workload LSM trees were built for.",
+  [
+   "pg-wal-intro",
+   "pg-synchronous-commit",
+   "mysql-innodb-trx-mgmt",
+   "redis-persistence",
+   "mysql-doublewrite",
+   "pg-wal-config"
   ]
  ],
  [
@@ -95,10 +118,12 @@ SD.deep["2.3"] = [
   ]
  ],
  [
-  "Stampede arithmetic: a key that takes 2 seconds to recompute and is read 5,000 times a second expires. Until the first recomputation finishes, every reader misses, so about 2 × 5,000 = 10,000 requests each start the same expensive query. The fix is to let one caller recompute and make the rest wait or take the old value. Facebook's leases do this inside memcached: on a miss the server hands out a token for that key at most once every 10 seconds, and other readers are told to retry shortly, by which time the value is usually back. On keys prone to this, the paper reports peak database queries falling from 17K/s to 1.3K/s.\n\nCold start is the same failure for every key at once. Google's SRE book offers a useful distinction: with a latency cache the service can carry its load when the cache is empty; with a capacity cache it cannot, and the cache has quietly become a hard dependency. Its remedies are to overprovision, or to add load slowly so the cache warms first. Facebook warms a new cluster by reading from a warm cluster's cache instead of the database.",
+  "Stampede arithmetic: a key that takes 2 seconds to recompute and is read 5,000 times a second expires. Until the first recomputation finishes, every reader misses, so about 2 × 5,000 = 10,000 requests each start the same expensive query. The fix is to let one caller recompute and make the rest wait or take the old value. Facebook's leases do this inside memcached: on a miss the server hands out a token for that key at most once every 10 seconds, and other readers are told to retry shortly, by which time the value is usually back. On keys prone to this, the paper reports peak database queries falling from 17K/s to 1.3K/s.\n\nCold start is the same failure for every key at once. Google's SRE book offers a useful distinction: with a latency cache the service can carry its load when the cache is empty; with a capacity cache it cannot, and the cache has quietly become a hard dependency. Its remedies are to overprovision, or to add load slowly so the cache warms first. Facebook warms a new cluster by reading from a warm cluster's cache instead of the database.\n\nPenetration is the mirror case: requests for keys that do not exist, from a broken link or a crawler walking through IDs. Every one misses, nothing gets cached, and each reaches the database. The fix is negative caching, storing 'not found' with a short TTL, which DNS has long done because, as RFC 2308 puts it, it reduces the response time for negative answers. Against endless random guesses, a Bloom filter of the IDs that exist rejects most lookups up front, since it can answer 'definitely not here'; it must be updated on every insert, or new items look missing.",
   [
    "fb-memcache",
-   "sre-cascading-failures"
+   "sre-cascading-failures",
+   "rfc2308",
+   "cassandra-bloom"
   ]
  ],
  [
@@ -135,10 +160,18 @@ SD.deep["2.4"] = [
   ]
  ],
  [
-  "Replicas help reads because a read can be answered by any one copy. A write cannot be divided that way: to stay a copy, every replica must apply every change. Arithmetic: if the primary spends 80% of its capacity on writes, each replica spends roughly that much replaying them, leaving about 20% of each machine for reads. Three more replicas add read capacity and exactly zero write capacity.\n\nFailover is the second job, and asynchronous replication makes it lossy. PostgreSQL's documentation says the data lost is proportional to the replication delay at the moment of failover: whatever the primary had acknowledged but not yet shipped. GitHub's October 2018 incident shows the harder version. A 43-second network break led the failover tool to promote primaries in another data center, while the old primaries held a few seconds of writes that had never been replicated. Each side now had writes the other lacked, so they could not simply fail back; recovery involved restoring from backups, the service was degraded for 24 hours and 11 minutes, and one busy cluster alone had 954 stranded writes to reconcile.\n\nExpect the follow-up: who decides the primary is dead, and what happens to its un-replicated writes?",
+  "Replicas help reads because a read can be answered by any one copy. A write cannot be divided that way: to stay a copy, every replica must apply every change. Arithmetic: if the primary spends 80% of its capacity on writes, each replica spends roughly that much replaying them, leaving about 20% of each machine for reads. Three more replicas add read capacity and exactly zero write capacity.\n\nFailover is the second job, and asynchronous replication makes it lossy. PostgreSQL's documentation says the data lost is proportional to the replication delay at the moment of failover: whatever the primary had acknowledged but not yet shipped. GitHub's October 2018 incident shows the harder version. A 43-second network break led the failover tool to promote primaries in another data center, while the old primaries held a few seconds of writes that had never been replicated. Each side now had writes the other lacked, so they could not simply fail back; recovery involved restoring from backups, the service was degraded for 24 hours and 11 minutes, and one busy cluster alone had 954 stranded writes to reconcile.\n\nExpect the follow-up: who decides the primary is dead? A primary that is only slow or cut off may come back still accepting writes, so two machines both act as primary: split brain. PostgreSQL's documentation says the old primary must be told it is no longer primary, sometimes called STONITH (shoot the other node in the head), or both will think they are the primary, leading to confusion and data loss; PostgreSQL itself does not provide the software that detects the failure. Failover tools therefore decide by majority vote and fence the old node before promoting a new one.",
   [
    "pg-warm-standby",
-   "github-oct21"
+   "github-oct21",
+   "pg-failover"
+  ]
+ ],
+ [
+  "Replication copies every change faithfully, including the wrong ones. Run UPDATE users SET email = NULL without its WHERE clause and within a second every replica has applied it too. Google's SRE book is blunt about it: datastores that automatically sync multiple replicas guarantee that a corrupt row or an errant delete is pushed to all of your copies. Replicas protect against losing a machine, not against a bad write.\n\nPoint-in-time recovery is the protection. PostgreSQL's continuous archiving combines a file-system-level base backup with the archived WAL written since. A restore starts from the base backup and replays the log, and the replay need not run to the end: stop it just before the mistake, say at 14:02:59 for a 14:03 migration, and you get a consistent database as it was at that moment. The same log that feeds the replicas now feeds recovery.\n\nTwo operational rules follow. Test it: the SRE book notes that no one really wants backups, what people want are restores, and that you only know recovery works if you actually do it, so restore regularly into a scratch environment. And time it: copying a multi-terabyte base backup and replaying hours of log is your real recovery time, often far longer than anyone assumed.\n\nIn an interview, name both layers: replicas for read scale and failover, backups with archived logs for mistakes.",
+  [
+   "sre-data-integrity",
+   "pg-continuous-archiving"
   ]
  ],
  [
@@ -151,10 +184,11 @@ SD.deep["2.4"] = [
 ];
 SD.deep["2.5"] = [
  [
-  "A shard key is one column whose value decides, for every row, which machine owns it. The router applies a rule to that value, and each machine then stores, indexes and writes only its own slice. This is the first rung on the ladder that adds write capacity, because no machine has to apply all the writes any more.\n\nNotion's sharding of Postgres is a concrete case. They chose the workspace ID as the key, since users typically query within a single workspace at a time, which avoids most cross-shard joins; every table reachable from a block carries that key so related rows land together. They created 480 logical shards spread evenly over 32 physical databases, 15 per database.\n\nThe key choice is the design decision, and the interviewer will ask you to justify it. Microsoft's guide lists the properties to argue from: the key should be immutable (changing it means moving the row to another machine), have high cardinality (a boolean can only ever give two shards), spread data and load evenly, and match the dominant query so that most requests resolve against one shard.",
+  "A shard key is one column whose value decides, for every row, which machine owns it. The router applies a rule to that value, and each machine then stores, indexes and writes only its own slice. This is the first rung on the ladder that adds write capacity, because no machine has to apply all the writes any more.\n\nNotion's sharding of Postgres is a concrete case. They chose the workspace ID as the key, since users typically query within a single workspace at a time, which avoids most cross-shard joins; every table reachable from a block carries that key so related rows land together. They created 480 logical shards spread evenly over 32 physical databases, 15 per database.\n\nThe key choice is the design decision, and the interviewer will ask you to justify it. Microsoft's guide lists the properties to argue from: the key should be immutable (changing it means moving the row to another machine), have high cardinality (a boolean can only ever give two shards), spread data and load evenly, and match the dominant query so that most requests resolve against one shard.\n\nSharding and replication compose rather than compete. Each shard is itself a primary with replicas; MongoDB makes this mandatory, requiring shards to be deployed as replica sets for redundancy and high availability. Sharding adds write capacity and room for data; the replicas inside each shard add read capacity and failover.",
   [
    "notion-sharding",
-   "azure-sharding"
+   "azure-sharding",
+   "mongodb-shards"
   ]
  ],
  [
@@ -186,12 +220,21 @@ SD.deep["2.5"] = [
   ]
  ],
  [
-  "Every scheme maps a key to exactly one shard, so all traffic for one key value lands on one machine. Hashing spreads different keys apart; it cannot spread one key. If one tenant produces 30% of the traffic, the shard holding it gets that 30% plus its share of everyone else. AWS's DynamoDB guide warns that such 'hot' partitions get throttled while capacity elsewhere sits unused, and gives a telling example: device ID is a good key if devices are similarly busy and a bad one if a single device is far more popular than the rest. Discord saw the effect at scale: one busy channel made a hot partition, and latency rose for every query served by the nodes holding it.\n\nRemedies work on the key, not the scheme: cache the hot item, give it a dedicated shard, or split it into sub-keys.\n\nThe second cost is anything that spans shards. Microsoft's guide says cross-shard queries fan out to all shards, and cross-shard transactions need protocols such as two-phase commit that add latency and failure modes; Figma chose not to support atomic cross-shard transactions at all. Hence the advice: choose the key so the common operations stay within one shard.",
+  "Consistent hashing picks one owner per key; replication needs several. Dynamo's answer: the node that owns a key coordinates it and also replicates it at the N−1 clockwise successor nodes in the ring, so with N = 3 a key lives on its owner and the next two machines along. Virtual nodes add a twist: the next positions clockwise may belong to the same physical machine, which would put two copies in one place. So the preference list is built by skipping positions in the ring to ensure it contains only distinct physical nodes.\n\nFailure then needs no emergency copying. If a node dies, requests for its keys go to the next node clockwise, which already holds a replica. Without virtual nodes that one neighbour inherits the dead node's whole load; with them, the load spreads over many machines.\n\nFinding the owner is cheap: keep the node positions in a sorted array and binary-search for the first position at or after the key's hash, wrapping round to the start.\n\nTwo ring-free schemes give the same small movement. Rendezvous, or highest random weight, hashing scores every node by hashing the node's id together with the key, and the highest score wins; removing a node changes the winner only for the keys it held. Jump consistent hash computes a bucket number from the key in about five lines of code with nothing stored, but its buckets must be numbered sequentially, so it suits data shards better than cache servers that come and go.\n\nWhere it bites: a memcached fleet hashed mod N that grows by one server misses on most keys at once, and that load lands on the database.",
+  [
+   "dynamo-sosp07",
+   "rfc8584",
+   "jump-hash"
+  ]
+ ],
+ [
+  "Every scheme maps a key to exactly one shard, so all traffic for one key value lands on one machine. Hashing spreads different keys apart; it cannot spread one key. If one tenant produces 30% of the traffic, the shard holding it gets that 30% plus its share of everyone else. AWS's DynamoDB guide warns that such 'hot' partitions get throttled while capacity elsewhere sits unused, and gives a telling example: device ID is a good key if devices are similarly busy and a bad one if a single device is far more popular than the rest. Discord saw the effect at scale: one busy channel made a hot partition, and latency rose for every query served by the nodes holding it.\n\nRemedies work on the key, not the scheme, and depend on which way the heat runs. A read-hot key is solved by a cache, or several cache copies, in front of its shard. A write-hot key such as a like counter has to be split: AWS's DynamoDB guide adds a random suffix to the key so writes spread over several partitions (likes:42#0 to #7), and names the price, that reading it back means querying every suffix and merging the results. A giant tenant gets a dedicated shard.\n\nThe second cost is anything that spans shards. Microsoft's guide says cross-shard queries fan out to all shards, and cross-shard transactions need protocols such as two-phase commit that add latency and failure modes; Figma chose not to support atomic cross-shard transactions at all. Hence the advice: choose the key so the common operations stay within one shard.",
   [
    "dynamodb-partition-key",
    "discord-trillions",
    "azure-sharding",
-   "figma-sharding"
+   "figma-sharding",
+   "dynamodb-write-sharding"
   ]
  ]
 ];
@@ -230,6 +273,22 @@ SD.deep["2.6"] = [
    "dynamo-sosp07",
    "kleppmann-cap"
   ]
+ ],
+ [
+  "Between 'behaves like one copy' and 'converges eventually' sit several useful models, and they are ordered. Jepsen's map defines model x as stronger than y when every history x allows, y allows too; for single objects, linearizable implies sequential, which implies causal.\n\nCausal consistency keeps cause before effect. Jepsen's example is a chat: one person asks 'lunch?', and two others answer 'yes' and 'no'. Readers may see the two answers in either order, but nobody ever sees an answer before the question.\n\nSession guarantees are weaker and only cover what one client sees. Read your writes: after you write, your own later reads include it (the profile-rename bug in read replicas breaks exactly this). Monotonic reads: once you have seen a state, later reads never go back to an older one, which happens when a client bounces between replicas with different lag.\n\nWeaker models survive more failures. Jepsen notes that models at or above read-your-writes can be at most sticky available: every client keeps working through a partition only if it stays on the same server. Monotonic reads can be totally available. Linearizability cannot.\n\nThe practical rule: choose, per feature, the weakest model users would not notice. A comment thread needs causal order, a profile page needs read-your-writes, and a like count can be eventual.",
+  [
+   "jepsen-models",
+   "jepsen-causal",
+   "jepsen-read-your-writes",
+   "jepsen-monotonic-reads"
+  ]
+ ],
+ [
+  "Suppose a customer's address is saved through replica US at 10:00:00 and corrected through replica EU two seconds later. If the US clock runs three seconds fast, the first write is stamped 10:00:03 and the correction 10:00:02. Last-write-wins keeps the larger timestamp, so both replicas converge on the old address and the correction vanishes without an error. Riak's documentation names the problem: timestamps are not a reliable resolution mechanism, they always bear the risk of data loss, and last-write-wins necessarily drops some writes when updates are concurrent.\n\nThe fix is to track causality instead of time. Dynamo attaches a vector clock to each version: a list of (node, counter) pairs, with a node's counter bumped when it handles a write. Comparing two clocks gives one of two answers. If every counter in the first is less than or equal to the matching counter in the second, the first is an ancestor and can be dropped safely. Otherwise the writes were concurrent, neither having seen the other, and both versions are kept for reconciliation; Dynamo's shopping cart merges them, and Riak calls the kept versions siblings.\n\nWhere it bites: last-write-wins is a common default because it is simple. Accept it only where losing one of two concurrent writes does not matter, such as a 'last seen' time, and for anything else merge versions or route all writes for a key through one leader.",
+  [
+   "riak-conflict-resolution",
+   "dynamo-sosp07"
+  ]
  ]
 ];
 SD.deep["2.7"] = [
@@ -246,10 +305,22 @@ SD.deep["2.7"] = [
   ]
  ],
  [
-  "Object storage is a giant key-to-file map reached over HTTP: put a whole object under a name, get it back by name. You cannot update the middle of an object or query its contents, and in exchange the store handles replication and scale. Amazon S3 says its standard class stores objects redundantly on multiple devices across at least three Availability Zones, checks integrity with checksums, repairs lost redundancy, and is designed for 99.999999999% durability over a year. Working that out: an annual loss chance of 1 in 100 billion per object means that with 10 million objects you would expect to lose one about every 10,000 years.\n\nWhy not a BLOB column? The PostgreSQL wiki lists the costs: a performance hit, higher memory requirements, and backups that take significantly longer. A 2 GB video in a row makes every backup and every replica carry 2 GB that never changes. The wiki also names the price of keeping files outside: the file and its database row can get out of sync.\n\nThe standard design: metadata and the object key in the database, bytes in object storage, served through a CDN. Clients often upload directly to the object store.",
+  "Object storage is a giant key-to-file map reached over HTTP: put a whole object under a name, get it back by name. You cannot update the middle of an object or query its contents, and in exchange the store handles replication and scale. Amazon S3 says its standard class stores objects redundantly on multiple devices across at least three Availability Zones, checks integrity with checksums, repairs lost redundancy, and is designed for 99.999999999% durability over a year. Working that out: an annual loss chance of 1 in 100 billion per object means that with 10 million objects you would expect to lose one about every 10,000 years.\n\nWhy not a BLOB column? The PostgreSQL wiki lists the costs: a performance hit, higher memory requirements, and backups that take significantly longer. A 2 GB video in a row makes every backup and every replica carry 2 GB that never changes. The wiki also names the price of keeping files outside: the file and its database row can get out of sync.\n\nThe standard design: metadata and the object key in the database, bytes in object storage, served through a CDN. Keep the bucket private. AWS recommends turning on all four Block Public Access settings for the account, because one bucket opened 'to get images working' exposes every object in it, private originals included. Private media goes out through short-lived signed URLs, and CloudFront recommends requiring its own URLs so nobody bypasses the signing by going to the origin. A random object name is not access control: any URL that grants access must expire.",
   [
    "s3-data-durability",
-   "pg-wiki-binary-files"
+   "pg-wiki-binary-files",
+   "s3-block-public-access",
+   "cloudfront-private-content"
+  ]
+ ],
+ [
+  "Sending uploads through your own servers is the trap: a 2 GB phone video ties up an app server's connection and memory for minutes, and a burst of uploads slows every ordinary request. So the app only decides, and the client sends the bytes straight to storage.\n\nThe flow: the client asks to upload; the app checks permission, writes a row with status pending and an object key, and returns a presigned URL for that key. AWS calls presigned URLs bearer tokens: whoever holds one can use it, multiple times, until it expires (up to 7 days from the SDK), so keep expiry short and enforce one use in the app if you need it. A presigned PUT cannot set a size range; a presigned POST policy can, with a content-length-range condition. Large files use multipart upload: parts go up independently, in any order, and a failed part is resent alone; AWS recommends it from 100 MB. Parts of an unfinished upload keep costing storage until it is completed or aborted, so add a lifecycle rule that aborts incomplete uploads.\n\nWhen the object lands, an S3 event notification (to a queue, SNS, Lambda or EventBridge) moves the row to uploaded and workers take over. They check the real file type, since OWASP notes the client's Content-Type is trivial to spoof; scan for malware; re-encode images, removing metadata such as GPS location; and produce thumbnails and video renditions. Only then is the row ready.\n\nRows and files drift apart unless something cleans up. A client that vanishes leaves a pending row; a deleted row leaves the original, its derived copies and CDN copies behind. Delete the row and enqueue the file deletions in the same transaction (an outbox), and run a periodic sweep for stale pending rows and unreferenced objects.",
+  [
+   "s3-presigned-urls",
+   "s3-post-policy",
+   "s3-multipart",
+   "s3-event-notifications",
+   "owasp-file-upload"
   ]
  ],
  [
@@ -278,16 +349,18 @@ SD.deep["2.7"] = [
 ];
 SD.deep["2.8"] = [
  [
-  "Auto-increment works because one database hands out every number in turn, and that single turnstile is also the problem: every insert anywhere must go through it, and if it is down nothing can be created. Once data is split over many database servers, each one counting 1, 2, 3 on its own would produce clashing IDs.\n\nFlickr's \"ticket servers\" show the classic patch. A dedicated MySQL box does nothing but issue numbers (a REPLACE INTO on a one-row table, then read LAST_INSERT_ID). To avoid a single point of failure they run two and split the ID space into evens and odds: one server steps by 2 starting at 1, the other by 2 starting at 2, and callers round-robin between them. The cost is visible in their own write-up: the two sides drift out of step, so IDs are unique but no longer strictly in creation order. Vitess softens the bottleneck differently, letting each server reserve a block of, say, 1000 values at a time.\n\n\"Leak your volume\" means this: sign up today and get user 5,000, sign up a week later and get 5,700, and you have measured their weekly growth. Vitess's documentation lists exactly this as a reason not to use auto-increment, alongside trying neighbouring IDs.",
+  "Auto-increment works because one database hands out every number in turn, and that single turnstile is also the problem: every insert anywhere must go through it, and if it is down nothing can be created. Once data is split over many database servers, each one counting 1, 2, 3 on its own would produce clashing IDs.\n\nFlickr's \"ticket servers\" show the classic patch. A dedicated MySQL box does nothing but issue numbers (a REPLACE INTO on a one-row table, then read LAST_INSERT_ID). To avoid a single point of failure they run two and split the ID space into evens and odds: one server steps by 2 starting at 1, the other by 2 starting at 2, and callers round-robin between them. The cost is visible in their own write-up: the two sides drift out of step, so IDs are unique but no longer strictly in creation order. Vitess softens the bottleneck differently, letting each server reserve a block of, say, 1000 values at a time.\n\n\"Leak your volume\" means this: sign up today and get user 5,000, sign up a week later and get 5,700, and you have measured their weekly growth. Vitess's documentation lists exactly this as a reason not to use auto-increment, alongside trying neighbouring IDs.\n\nExpect gaps, too. PostgreSQL's documentation says sequence increments are never rolled back, so sequences cannot be used where gapless numbering is needed, and values a session cached but did not use are lost when it ends. Never promise consecutive IDs; numbering that must be gapless by law, such as invoices, needs its own counter.",
   [
    "flickr-ticket-servers",
-   "vitess-sequences"
+   "vitess-sequences",
+   "pg-create-sequence"
   ]
  ],
  [
-  "Where do the other 6 bits go? A UUID is 128 bits, but 4 are fixed to say \"version 4\" and 2 to mark the variant, so RFC 9562 counts 122 random ones. No coordination is needed because the space is so large that two independent generators picking at random will not meet. My arithmetic, by the birthday bound: the chance of any collision among n IDs is about n squared divided by 2 times 2^122. For a billion IDs that is 10^18 / 10^37, roughly one in 10^19.\n\nThe index cost comes from how a B-tree stores keys: sorted, in pages. Sequential keys always land on the rightmost page, which stays in memory. Random keys land on a random page each time. The RFC's wording is that new values created in succession are not close to each other in the index, so inserts happen at random locations, and the effect on B-trees \"can be dramatic\". Picture filing each new invoice at a random spot in a warehouse of cabinets instead of at the end of the last drawer: once the index is bigger than RAM, most inserts must first fetch a cold page from disk.\n\n\"Not sortable\" matters too: ORDER BY id says nothing about creation order, so you need a separate created_at column and index.",
+  "Where do the other 6 bits go? A UUID is 128 bits, but 4 are fixed to say \"version 4\" and 2 to mark the variant, so RFC 9562 counts 122 random ones. No coordination is needed because the space is so large that two independent generators picking at random will not meet. My arithmetic, by the birthday bound: the chance of any collision among n IDs is about n squared divided by 2 times 2^122. For a billion IDs that is 10^18 / 10^37, roughly one in 10^19.\n\nThe index cost comes from how a B-tree stores keys: sorted, in pages. Sequential keys always land on the rightmost page, which stays in memory. Random keys land on a random page each time. The RFC's wording is that new values created in succession are not close to each other in the index, so inserts happen at random locations, and the effect on B-trees \"can be dramatic\". Picture filing each new invoice at a random spot in a warehouse of cabinets instead of at the end of the last drawer: once the index is bigger than RAM, most inserts must first fetch a cold page from disk.\n\n\"Not sortable\" matters too: ORDER BY id says nothing about creation order, so you need a separate created_at column and index.\n\nIt hurts most where the table itself is stored in key order. InnoDB keeps each table's rows in a clustered index that is typically the primary key, and every secondary index entry carries the primary key; MySQL's manual says a long primary key makes the secondary indexes use more space, so a short one is advantageous. A random 16-byte key therefore scatters the table itself and widens every other index.",
   [
-   "rfc9562"
+   "rfc9562",
+   "mysql-innodb-index-types"
   ]
  ],
  [
