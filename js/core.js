@@ -512,7 +512,8 @@ window.SD = window.SD || {};
     if (opts.count) count(opts.count);
     if (opts.quest) bumpQuest(opts.quest, 1);
     var after = SD.levelInfo(s.xp);
-    if (after.level > before) { SD.toast('⬆️ Level ' + after.level + ' — ' + after.title, 'gold'); SD.confetti(); SD.beep('levelup'); if (SD.audio) SD.audio.say('levelUp'); }
+    if (after.level > before) { if (!SD.hero || !SD.hero.ready) SD.toast('⬆️ Level ' + after.level + ' — ' + after.title, 'gold');   // the hero's banner (js/hero.js) shows it otherwise
+      SD.confetti(); SD.beep('levelup'); if (SD.audio) SD.audio.say('levelUp'); }
     checkBadges(); SD.save();
     return earned;
   };

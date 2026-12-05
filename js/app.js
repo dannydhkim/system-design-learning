@@ -35,6 +35,7 @@
     var cs = SD.cloud.describe();
     hud.appendChild(h('div', { class: 'meters' },
       SD.player.button(),
+      SD.hero.hudButton(),
       cs.icon ? h('a', { class: 'meter cloud ' + cs.cls, href: '#/settings', title: 'Cloud sync: ' + cs.word, 'aria-label': 'Cloud sync: ' + cs.word }, cs.icon) : null,
       h('div', { class: 'lvl', title: lv.into + ' / ' + lv.span + ' XP to next level' }, h('b', {}, 'Lv ' + lv.level), h('span', { class: 'ltitle' }, lv.title), h('div', { class: 'track' }, fill)),
       (function () { var r = SD.ladder.now(); return h('a', { class: 'meter rank t' + r.tier, href: '#/stats', title: 'Ranked ladder: ' + r.label + ' · ' + r.rp + ' RP' + (r.span ? ' (' + r.into + ' / ' + r.span + ' to the next division)' : ''), 'aria-label': 'Rank ' + r.label }, r.icon + ' ', h('b', {}, r.label)); })(),
@@ -57,6 +58,7 @@
       return h('div', { class: 'quest' + (q.done ? ' done' : '') }, h('span', {}, (q.done ? '✅ ' : '◻️ ') + q.text), h('div', { class: 'track' }, f), h('em', {}, q.n + '/' + q.goal));
     })));
     main.appendChild(hero);
+    main.appendChild(SD.hero.band());
 
     SD.worlds.forEach(function (w) {
       var sec = h('section', { class: 'world' }, h('h2', {}, w.title), h('p', { class: 'muted' }, w.blurb));
@@ -633,6 +635,7 @@
     else if (v === 'boss') viewBoss(id);
     else if (v === 'stats') viewStats();
     else if (v === 'settings') viewSettings();
+    else if (v === 'hero') SD.hero.view(main, id);
     else viewMap();
     SD.audio.music((v === 'arcade' || v === 'boss') && id ? v : 'study');
     drawHud();
@@ -645,6 +648,7 @@
     SD.load().then(SD.initContent).then(function () {
       SD.on(drawHud);
       window.addEventListener('hashchange', route);
+      SD.hero.start();
       route();
       SD.cloud.start();
       startOffline();
