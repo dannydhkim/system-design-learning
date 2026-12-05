@@ -25,10 +25,10 @@ window.SD = window.SD || {};
   /* ---------- colour families ---------- */
   // Each kind of box gets a family; css/iso.css gives each family its three face colours.
   var FAMILY = {
-    client: 'client', queue: 'queue',
+    client: 'client', queue: 'queue', stream: 'queue',
     service: 'blue', app: 'blue', idgen: 'blue', lambda: 'blue', sidecar: 'blue',
     worker: 'green', transcoder: 'green', cron: 'green',
-    lb: 'amber', apigateway: 'amber', gateway: 'amber', ratelimiter: 'amber', breaker: 'amber', loadshedder: 'amber', bulkhead: 'amber',
+    lb: 'amber', autoscaler: 'amber', router: 'amber', region: 'amber', apigateway: 'amber', gateway: 'amber', ratelimiter: 'amber', breaker: 'amber', loadshedder: 'amber', bulkhead: 'amber',
     cache: 'gold', writebehind: 'gold', features: 'gold',
     cdn: 'teal', websocket: 'teal', ws: 'teal', edgecompute: 'teal', pubsub: 'teal', streambroker: 'teal',
     db: 'violet', replica: 'violet', shard: 'violet', objectstore: 'violet', blob: 'violet', searchindex: 'violet', search: 'violet',
