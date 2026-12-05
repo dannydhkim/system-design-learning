@@ -15,7 +15,7 @@
     var rig = RIG.RIGS[spec.rig];
     if (!rig || !window.BreakscaleSim) { el.appendChild(feedback(false, 'The simulator could not be loaded, so this lab cannot run. Reload the page to try again.')); return; }
     var narrow = (el.clientWidth || window.innerWidth) < 560;
-    var W = narrow ? 360 : 760, BW = narrow ? 108 : 128, BH = 54, PAD = 12;
+    var ISO = SD.iso, W = narrow ? 360 : 760, BW = narrow ? 108 : 128, BH = ISO.dims(BW).h, PAD = 12;
     var mi = 0, s = RIG.defaults(rig), running = null, paid = {}, inputs = {}, nodeEls = {}, edgeEls = {};
     var sit = rig.missions.length - 1, resumed = 0;
     // Missions already passed are remembered with the topic, so leaving the page mid-lab neither sends the player
@@ -32,53 +32,43 @@
     function cur() { return RIG.settingsFor(rig, mi, s, sit); }
 
     /* ---------- the picture ---------- */
-    var cols = 0, rows = 0;
+    // Isometric blocks on a gridded floor (js/iso.js); requests are dots moving along the arrows, and the pills above a
+    // block say how busy it is and what it turns away. The numbers all come from the engine's view.
+    var cols = 0, rows = 0, gD = svg('g', { class: 'dots' }), dots = ISO.flow(gD), TOP = PAD + 44;
+    canvas.insertBefore(gD, gN); canvas.classList.add('iso');
     rig.layout.forEach(function (n) { cols = Math.max(cols, n[3]); rows = Math.max(rows, n[4]); });
-    // Wide screens read left to right; a phone turns the same grid on its side and reads top to bottom.
-    var along = narrow ? 84 : (W - BW - 2 * PAD) / Math.max(1, cols), across = narrow ? (rows ? (W - BW - 2 * PAD) / rows : 0) : 76;
-    var H = narrow ? 2 * PAD + cols * along + BH + 10 : 2 * PAD + rows * across + BH + 10;
+    // Wide screens read left to right; a phone turns the same grid on its side and reads top to bottom. Each step leaves
+    // room above a block for its pills.
+    var along = narrow ? BH + 48 : (W - BW - 2 * PAD) / Math.max(1, cols), across = narrow ? (rows ? (W - BW - 2 * PAD) / rows : 0) : BH + 46;
+    var H = narrow ? TOP + cols * along + BH + PAD : TOP + rows * across + BH + PAD;
     canvas.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    ISO.floor(canvas, W, H);
     function pos(n) {
-      return narrow ? { x: rows ? PAD + n[4] * across : (W - BW) / 2, y: PAD + 10 + n[3] * along }
-        : { x: PAD + n[3] * along, y: PAD + 10 + n[4] * across };
-    }
-    function ends(a, b) {
-      var ax = a.x + BW / 2, ay = a.y + BH / 2, bx = b.x + BW / 2, by = b.y + BH / 2, dx = bx - ax, dy = by - ay;
-      var len = Math.sqrt(dx * dx + dy * dy) || 1, t = Math.min((BW / 2 + 3) / Math.abs(dx || 1e-9), (BH / 2 + 3) / Math.abs(dy || 1e-9));
-      if (t > 0.5) t = 0.5;
-      return { x1: ax + dx * t, y1: ay + dy * t, x2: bx - dx * t, y2: by - dy * t, ux: dx / len, uy: dy / len };
+      return narrow ? { x: rows ? PAD + n[4] * across : (W - BW) / 2, y: TOP + n[3] * along }
+        : { x: PAD + n[3] * along, y: TOP + n[4] * across };
     }
     function drawPicture() {
-      var built = rig.build(cur()), present = {}, at = {}, names = [];
-      built.nodes.forEach(function (n) { present[n[0]] = 1; });
+      var built = rig.build(cur()), present = {}, kind = {}, at = {}, names = [];
+      built.nodes.forEach(function (n) { present[n[0]] = 1; kind[n[0]] = n[1]; });
       while (gE.firstChild) gE.removeChild(gE.firstChild);
       while (gN.firstChild) gN.removeChild(gN.firstChild);
-      nodeEls = {}; edgeEls = {};
-      rig.layout.forEach(function (n) {
+      dots.clear(); nodeEls = {}; edgeEls = {};
+      // Painter's order: the blocks further back (higher up) are drawn first.
+      rig.layout.slice().sort(function (a, b) { return pos(a).y - pos(b).y; }).forEach(function (n) {
         var id = n[0];
         if (n[5] && !present[id]) return;
-        var p = at[id] = pos(n), g = svg('g', { class: 'node', transform: 'translate(' + p.x + ',' + p.y + ')' });
-        g.appendChild(svg('rect', { class: 'box', width: BW, height: BH, rx: 9 }));
-        var t = svg('text', { class: 'name' + (n[2].length > 12 ? ' small' : ''), x: BW / 2, y: 20, 'text-anchor': 'middle' });
-        t.textContent = n[1] + ' ' + n[2];
-        var read = svg('text', { class: 'read', x: BW / 2, y: 36, 'text-anchor': 'middle' });
-        var track = svg('rect', { class: 'track', x: 8, y: 43, width: BW - 16, height: 5, rx: 2.5 }), fill = svg('rect', { class: 'meter', x: 8, y: 43, width: 0, height: 5, rx: 2.5 });
-        var shed = svg('text', { class: 'shed', x: BW - 2, y: -4, 'text-anchor': 'end' });
-        [t, read, track, fill, shed].forEach(function (c) { g.appendChild(c); });
-        if (!present[id]) g.setAttribute('data-state', 'off');
-        nodeEls[id] = { g: g, read: read, fill: fill, shed: shed };
-        names.push(n[2]);
-        gN.appendChild(g);
+        var p = pos(n), b = ISO.node({ id: id, kind: kind[id] || 'service', icon: n[1], name: n[2], w: BW });
+        at[id] = { x: p.x, y: p.y, w: BW, h: b.d.h };
+        b.g.setAttribute('class', b.g.getAttribute('class') + ' node');
+        b.g.setAttribute('transform', 'translate(' + p.x + ',' + p.y + ')');
+        if (!present[id]) b.state('off');
+        nodeEls[id] = b; b.within(p.x, W);
+        gN.appendChild(b.g);
       });
+      rig.layout.forEach(function (n) { if (at[n[0]]) names.push(n[2]); });
       built.edges.forEach(function (e) {
-        var a = at[e[0]], b = at[e[1]];
-        if (!a || !b) return;
-        var q = ends(a, b), hx = q.x2 - q.ux * 9, hy = q.y2 - q.uy * 9;
-        var g = svg('g', { class: 'edge' }), wire = svg('line', { class: 'wire' }), flow = svg('line', { class: 'flow' }), head = svg('polygon', { class: 'head' });
-        [wire, flow].forEach(function (ln) { ln.setAttribute('x1', q.x1); ln.setAttribute('y1', q.y1); ln.setAttribute('x2', hx); ln.setAttribute('y2', hy); });
-        head.setAttribute('points', [q.x2, q.y2, hx - q.uy * 5, hy + q.ux * 5, hx + q.uy * 5, hy - q.ux * 5].map(function (v) { return v.toFixed(1); }).join(' '));
-        g.appendChild(wire); g.appendChild(flow); g.appendChild(head); gE.appendChild(g);
-        edgeEls[e[0] + '>' + e[1]] = { g: g, flow: flow };
+        var a = at[e[0]], b = at[e[1]], line = a && b && ISO.route(a, b), arrow = ISO.arrow(gE, line);
+        if (arrow) edgeEls[e[0] + '>' + e[1]] = arrow;
       });
       canvas.setAttribute('aria-label', 'The system under test: ' + names.join(', ') + '. The figures are repeated in the tiles below while it runs.');
     }
@@ -89,22 +79,25 @@
         var e = edgeEls[k], f = v.edges[k] || 0, to = v.nodes[k.split('>')[1]];
         // A worker-style pull has no flow of its own; fall back to what the target takes in.
         if (!f && to && to.arriving > 0 && Object.keys(edgeEls).filter(function (x) { return x.split('>')[1] === k.split('>')[1]; }).length === 1) f = to.arriving;
-        var live = f > 0.5, share = live ? Math.log(1 + 30 * f / top) / Math.log(31) : 0;
-        e.g.setAttribute('class', 'edge ' + (live ? (to && to.refused > 0.02 * Math.max(1, to.arriving) ? 'live hurt' : 'live') : 'idle'));
-        var cycle = 30 - 20 * share;
-        e.flow.style.setProperty('--on', '3'); e.flow.style.setProperty('--off', (cycle - 3).toFixed(1));
-        e.flow.style.setProperty('--cycle', (-cycle).toFixed(1)); e.flow.style.setProperty('--dur', (1.1 - 0.75 * share).toFixed(2) + 's');
+        var live = f > 0.5, lost = to && to.kind !== 'client' && to.arriving > 0 ? to.refused / to.arriving : 0, hurt = live && lost > 0.02;
+        e.g.setAttribute('class', 'edge ' + (live ? (hurt ? 'live hurt' : 'live') : 'idle'));
+        dots.set(k, e.line, live ? { share: ISO.share(f, top), lost: hurt ? lost : 0 } : null);
       });
       Object.keys(nodeEls).forEach(function (id) {
-        var e = nodeEls[id], n = v.nodes[id];
+        var b = nodeEls[id], n = v.nodes[id];
         if (!n) return;
-        var losing = n.kind !== 'client' && (n.refused > 0.02 * Math.max(1, n.arriving) || n.errors > 0.5), passive = PASSIVE[n.kind];
-        e.g.setAttribute('data-state', n.kind === 'client' ? 'src' : losing ? 'bad' : n.busy > 0.8 ? 'warn' : 'ok');
-        if (passive) e.g.setAttribute('data-passive', '1');
-        e.read.textContent = n.kind === 'client' ? rate(n.arriving || 0) + ' /s sent' : n.state ? n.state + ' · ' + rate(n.arriving) + ' /s'
-          : passive ? rate(n.arriving) + ' /s in' : n.queued >= 1 ? (narrow ? '' : rate(n.arriving) + ' /s · ') + rate(n.queued) + ' waiting' : rate(n.arriving) + ' /s · ' + Math.round(n.busy * 100) + '%';
-        e.fill.setAttribute('width', passive ? 0 : Math.max(0, Math.min(1, n.busy)) * (BW - 16));
-        e.shed.textContent = n.kind === 'client' ? '' : n.refused > 0.02 * Math.max(1, n.arriving) ? '−' + rate(n.refused) + ' /s' : n.errors > 0.5 ? 'errors' : '';
+        var losing = n.kind !== 'client' && n.refused > 0.02 * Math.max(1, n.arriving), passive = PASSIVE[n.kind], busy = Math.max(0, Math.min(1, n.busy || 0));
+        var st = n.kind === 'client' ? 'src' : losing || n.errors > 0.5 ? 'bad' : busy > 0.8 ? 'warn' : 'ok', tone = st === 'bad' ? 'bad' : st === 'warn' ? 'warn' : 'ok';
+        b.state(st);
+        if (passive) b.g.setAttribute('data-passive', '1');
+        var main = n.kind === 'client' ? { text: rate(n.arriving || 0) + ' /s sent', tone: 'info' }
+          : n.state ? { text: n.state + ' · ' + rate(n.arriving) + ' /s', tone: tone }
+          : passive ? { text: rate(n.arriving) + ' /s in', tone: tone }
+          : { text: rate(n.arriving) + ' /s · ' + Math.round(busy * 100) + '%', bar: busy, tone: tone };
+        // At most two pills, so a block's pills never reach the block above it.
+        var extra = n.kind === 'client' ? null : losing ? { text: '−' + rate(n.refused) + ' /s refused', tone: 'bad' } : n.errors > 0.5 ? { text: 'errors', tone: 'bad' }
+          : n.queued >= 1 ? { text: rate(n.queued) + ' waiting', tone: 'warn' } : null;
+        b.pills([main, extra]);
       });
     }
 
@@ -274,7 +267,7 @@
     el.appendChild(controls);
     el.appendChild(h('div', { class: 'row' }, runBtn));
     el.appendChild(hud); el.appendChild(charts); el.appendChild(out);
-    el.appendChild(h('p', { class: 'muted lt-key' }, rig.note + ' Moving dashes are requests; the bar in a box is how many of its slots are taken; red means requests are being refused or failed. Simulated with the ',
+    el.appendChild(h('p', { class: 'muted lt-key' }, rig.note + ' Moving dots are requests: more dots, moving faster, means more traffic, and a dot that fades out at the end of an arrow was refused. The pill above a block says how busy it is; red means requests are being refused or failed. Simulated with the ',
       h('a', { href: 'https://github.com/workersio/breakscale', target: '_blank', rel: 'noopener noreferrer' }, 'Breakscale'), ' engine; the capacities are illustrative.'));
     buildControls();
     if (ctx.resume) { var keep = assign({}, s); setMission(); assign(s, keep); edited(); } else setMission();   // edited() also offers "Next" again if this mission was passed

@@ -1,0 +1,69 @@
+/* The isometric picture layer of the animated labs (js/iso.js): blocks on a gridded floor, request dots, status pills.
+   Loaded after css/style.css; everything here is scoped to svg.iso so the older flat diagrams are untouched. */
+.diagram.iso { overflow: visible; }
+.iso-wrap, .canvaswrap:has(> .diagram.iso) { background: radial-gradient(ellipse at 50% 30%, #18213a 0%, var(--bg2) 70%); }
+.iso-wrap { margin: 4px 0 14px; }
+.diagram.iso .gridline { stroke: rgba(154, 166, 196, .09); stroke-width: 1; fill: none; }
+
+/* ---------- blocks ---------- */
+.diagram.iso .blk { --top: #5b7cfa; --left: #3b5bdb; --right: #2c46b0; }
+.diagram.iso .fam-blue   { --top: #6d8bff; --left: #4263eb; --right: #2f4bc0; }
+.diagram.iso .fam-green  { --top: #4ade80; --left: #16a34a; --right: #0f7a37; }
+.diagram.iso .fam-amber  { --top: #fcd34d; --left: #d99a0b; --right: #a87405; }
+.diagram.iso .fam-gold   { --top: #fdba74; --left: #ea7a20; --right: #b85a10; }
+.diagram.iso .fam-teal   { --top: #5eead4; --left: #14b8a6; --right: #0e8a7c; }
+.diagram.iso .fam-violet { --top: #c4b5fd; --left: #8b5cf6; --right: #6537d1; }
+.diagram.iso .fam-rose   { --top: #fda4af; --left: #e11d48; --right: #ad1338; }
+.diagram.iso .fam-slate  { --top: #cbd5e1; --left: #64748b; --right: #475569; }
+.diagram.iso .fam-client { --top: #2b3658; --left: #222b47; --right: #1a2139; }
+.diagram.iso .face.top { fill: var(--top); }
+.diagram.iso .face.left { fill: var(--left); }
+.diagram.iso .face.right { fill: var(--right); }
+.diagram.iso .shadow { fill: rgba(0, 0, 0, .38); }
+.diagram.iso .crease { fill: none; stroke: rgba(255, 255, 255, .16); stroke-width: 1; }
+.diagram.iso .rim { fill: none; stroke: rgba(255, 255, 255, .22); stroke-width: 1; stroke-linejoin: round; transition: stroke .2s; }
+.diagram.iso text.ico { font-size: 17px; font-weight: 400; }
+.diagram.iso text.nm { fill: #fff; font-size: 11.5px; font-weight: 700; paint-order: stroke; stroke: rgba(8, 12, 24, .45); stroke-width: 3px; stroke-linejoin: round; }
+.diagram.iso text.nm.small { font-size: 10px; }
+.diagram.iso text.nm.under { fill: var(--text); stroke: var(--bg2); }
+.diagram.iso .person rect, .diagram.iso .person circle { stroke: rgba(8, 12, 24, .5); stroke-width: .8; }
+.diagram.iso .person.p0 > * { fill: var(--accent); } .diagram.iso .person.p1 > * { fill: var(--accent2); }
+.diagram.iso .person.p2 > * { fill: var(--gold); } .diagram.iso .person.p3 > * { fill: var(--good); }
+.diagram.iso .tray.face { fill: rgba(167, 139, 250, .07); }
+.diagram.iso .tray.rim { stroke: var(--accent2); stroke-dasharray: 4 3; stroke-opacity: .7; }
+.diagram.iso .job { fill: none; stroke: rgba(167, 139, 250, .35); stroke-width: 1.2; transition: fill .2s; }
+.diagram.iso .job.on { fill: var(--accent2); stroke: #ddd6fe; }
+
+/* states: busy (warn), losing requests (bad), not in the design (off), the traffic source (src) */
+.diagram.iso .blk[data-state="warn"] .rim { stroke: var(--warn); stroke-width: 2; }
+.diagram.iso .blk[data-state="bad"] .rim { stroke: var(--bad); stroke-width: 2.5; animation: dg-alarm .9s ease-in-out infinite; }
+.diagram.iso .blk[data-state="bad"] .face.top { filter: brightness(1.12); }
+.diagram.iso .blk[data-state="off"] { opacity: .42; filter: saturate(.25); }
+.diagram.iso .node { cursor: grab; outline: none; }
+.diagram.iso.running .node, .diagram.iso.rig .node { cursor: default; }
+.diagram.iso .node:focus-visible .rim { stroke: var(--accent); stroke-width: 2.5; }
+.diagram.iso .node.sel .rim { stroke: var(--gold); stroke-width: 3; }
+
+/* ---------- pills ---------- */
+.diagram.iso .pill rect:first-child { fill: rgba(20, 27, 46, .92); stroke: var(--line); stroke-width: 1; }
+.diagram.iso .pill text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 600; fill: var(--text); }
+.diagram.iso .pill .ptrack { fill: var(--bg); }
+.diagram.iso .pill .pfill { fill: var(--good); }
+.diagram.iso .pill.ok rect:first-child { stroke: rgba(74, 222, 128, .55); } .diagram.iso .pill.ok text { fill: #bbf7d0; }
+.diagram.iso .pill.warn rect:first-child { stroke: rgba(251, 191, 36, .7); } .diagram.iso .pill.warn text { fill: #fde68a; } .diagram.iso .pill.warn .pfill { fill: var(--warn); }
+.diagram.iso .pill.bad rect:first-child { fill: rgba(80, 20, 36, .95); stroke: var(--bad); } .diagram.iso .pill.bad text { fill: #fecdd3; } .diagram.iso .pill.bad .pfill { fill: var(--bad); }
+.diagram.iso .pill.info rect:first-child { stroke: rgba(110, 231, 255, .55); } .diagram.iso .pill.info text { fill: #cffafe; } .diagram.iso .pill.info .pfill { fill: var(--accent); }
+.diagram.iso .pill.mute text { fill: var(--muted); }
+
+/* ---------- arrows and the requests moving along them ---------- */
+.diagram.iso .edge .wire { fill: none; stroke: #43517a; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; opacity: 1; stroke-dasharray: none; }
+.diagram.iso .edge .head { fill: #5a6a99; opacity: 1; }
+.diagram.iso .edge.live .wire { stroke: rgba(110, 231, 255, .38); opacity: 1; } .diagram.iso .edge.live .head { fill: var(--accent); }
+.diagram.iso .edge.hurt .wire { stroke: rgba(251, 113, 133, .55); } .diagram.iso .edge.hurt .head { fill: var(--bad); }
+.diagram.iso .edge.idle .wire { stroke: var(--muted); stroke-dasharray: 5 6; opacity: .45; } .diagram.iso .edge.idle .head { fill: var(--muted); opacity: .45; }
+.diagram.iso .dots { pointer-events: none; }
+.diagram.iso .dot { fill: var(--accent); stroke: rgba(8, 12, 24, .55); stroke-width: 1; }
+.diagram.iso .dot.msg { fill: var(--accent2); }
+.diagram.iso .dot.retry { fill: var(--warn); }
+.diagram.iso .dot.lost { fill: var(--bad); }
+.diagram.iso .edgetag text { font-size: 10px; }

@@ -652,15 +652,17 @@
   L.diagram = function (el, spec, ctx) {
     // Phones get a tall, narrow canvas so boxes stay finger-sized.
     var narrow = (el.clientWidth || window.innerWidth) < 560;
-    var W = narrow ? 360 : 760, H = narrow ? 560 : 440, BW = narrow ? 112 : 120, BH = 54;
+    var ISO = SD.iso, W = narrow ? 360 : 760, H = narrow ? 560 : 440, BW = narrow ? 112 : 120, BH = ISO.dims(BW).h, TOP = 28;
     var HLD = SD.hld, canSim = !!(spec.sim && window.BreakscaleSim && HLD);
     var nodes = {}, edges = {}, selected = null, best = 0, awarded = false, revealed = false, fails = 0, counted = false;
     var running = null, shown = null, nodeEls = {}, edgeEls = {};
     var label = function (id) { return (spec.labels && spec.labels[id]) || COMP[id][1]; };
     var palette = shuffle(spec.required.concat(Object.keys(spec.decoys || {})));
-    var canvas = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'diagram', role: 'group', 'aria-label': 'Architecture diagram canvas: select a caller, then the component it calls' });
-    var gE = svg('g', {}), gN = svg('g', {});
-    canvas.appendChild(gE); canvas.appendChild(gN);
+    var canvas = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'diagram iso', role: 'group', 'aria-label': 'Architecture diagram canvas: select a caller, then the component it calls' });
+    // Isometric blocks on a gridded floor (js/iso.js). During a load test, dots moving along the arrows are requests
+    // and the pills above a block say how busy it is and what it turns away.
+    var gE = svg('g', {}), gD = svg('g', { class: 'dots' }), gN = svg('g', {}), dots = ISO.flow(gD), floor = ISO.floor(canvas, W, H);
+    canvas.appendChild(gE); canvas.appendChild(gD); canvas.appendChild(gN);
     var pal = h('div', { class: 'palette' }), out = h('div', {}), hud = h('div', { class: 'lt-hud' });
     var hint = h('p', { class: 'muted' }, 'Tap a component to add or remove it, and drag boxes to arrange them. To draw an arrow, tap the caller and then the thing it calls. Tap the same pair again to remove it.');
     var runBtn = h('button', { class: 'btn primary', onclick: function () { if (running) finish(true); else run(); } });
@@ -669,7 +671,7 @@
     function freeSpot() {
       var n = Object.keys(nodes).length;
       var cols = narrow ? 3 : 4, gap = (W - 16 - cols * BW) / (cols - 1);
-      return [8 + (n % cols) * (BW + gap), 16 + Math.floor(n / cols) * (narrow ? 84 : 104)];
+      return [8 + (n % cols) * (BW + gap), TOP + Math.floor(n / cols) * (BH + 40)];
     }
     function edited() { if (shown) { shown = null; clear(out); paintHud(null); } }
     // Redrawing replaces every chip and box, so the one that had focus is found by id and focused again.
@@ -689,47 +691,36 @@
     }
     function pt(evt) { var m = canvas.getScreenCTM().inverse(); var p = canvas.createSVGPoint(); p.x = evt.clientX; p.y = evt.clientY; return p.matrixTransform(m); }
 
-    // An arrow runs from the edge of one box to the edge of the other, so the head is never hidden.
-    function ends(a, b) {
-      var ax = a.x + BW / 2, ay = a.y + BH / 2, bx = b.x + BW / 2, by = b.y + BH / 2, dx = bx - ax, dy = by - ay;
-      var len = Math.sqrt(dx * dx + dy * dy) || 1, t = Math.min((BW / 2 + 3) / Math.abs(dx || 1e-9), (BH / 2 + 3) / Math.abs(dy || 1e-9));
-      if (t > 0.5) t = 0.5;
-      return { x1: ax + dx * t, y1: ay + dy * t, x2: bx - dx * t, y2: by - dy * t, ux: dx / len, uy: dy / len, len: len * (1 - 2 * t) };
-    }
+    // An arrow runs from the edge of one block to the edge of the other along the floor's grid, so the head is never hidden.
+    function foot(n) { return { x: n.x, y: n.y, w: BW, h: BH }; }
     function placeEdge(k) {
       var p = k.split('>'), a = nodes[p[0]], b = nodes[p[1]], e = edgeEls[k];
       if (!a || !b || !e) return;
-      var g = ends(a, b), hx = g.x2 - g.ux * 9, hy = g.y2 - g.uy * 9;
-      [e.wire, e.flow].forEach(function (ln) { ln.setAttribute('x1', g.x1); ln.setAttribute('y1', g.y1); ln.setAttribute('x2', hx); ln.setAttribute('y2', hy); });
-      e.head.setAttribute('points', [g.x2, g.y2, hx - g.uy * 5, hy + g.ux * 5, hx + g.uy * 5, hy - g.ux * 5].map(function (v) { return v.toFixed(1); }).join(' '));
+      e.line = ISO.arrow(gE, ISO.route(foot(a), foot(b)), e.g).line;
+      if (e.dots) dots.set(k, e.line, e.dots);   // a box dragged after a test keeps its requests moving on the new path
     }
     function draw() {
       drawPalette();
       var again = focusedId(gN);
       while (gE.firstChild) gE.removeChild(gE.firstChild);
       while (gN.firstChild) gN.removeChild(gN.firstChild);
-      nodeEls = {}; edgeEls = {};
+      dots.clear(); nodeEls = {}; edgeEls = {};
       Object.keys(edges).forEach(function (k) {
         var p = k.split('>');
         if (!nodes[p[0]] || !nodes[p[1]]) return;
-        var g = svg('g', { class: 'edge' }), e = edgeEls[k] = { g: g, wire: svg('line', { class: 'wire' }), flow: svg('line', { class: 'flow' }), head: svg('polygon', { class: 'head' }) };
-        g.appendChild(e.wire); g.appendChild(e.flow); g.appendChild(e.head); gE.appendChild(g);
+        edgeEls[k] = { g: svg('g', { class: 'edge' }) };
+        gE.appendChild(edgeEls[k].g);
         placeEdge(k);
       });
-      Object.keys(nodes).forEach(function (id) {
-        var n = nodes[id], g = svg('g', { class: 'node' + (selected === id ? ' sel' : ''), transform: 'translate(' + n.x + ',' + n.y + ')', tabindex: 0,
-          role: 'button', 'aria-pressed': selected === id ? 'true' : 'false', 'aria-label': label(id), 'data-id': id });
-        g.appendChild(svg('rect', { class: 'box', width: BW, height: BH, rx: 9 }));
-        var t = svg('text', { class: 'name', x: BW / 2, y: 20, 'text-anchor': 'middle' }), full = label(id), fits = narrow ? 17 : 18;
-        // A long name is shortened to fit the box; the chip above the canvas and the tooltip keep it whole.
-        t.textContent = COMP[id][0] + ' ' + (full.length > fits ? full.slice(0, fits - 1).trim() + '…' : full);
-        if (full.length > (narrow ? 11 : 13)) t.setAttribute('class', 'name small');
-        var tip = svg('title', {}); tip.textContent = full; g.appendChild(tip);
-        var read = svg('text', { class: 'read', x: BW / 2, y: 36, 'text-anchor': 'middle' });
-        var track = svg('rect', { class: 'track', x: 8, y: 43, width: BW - 16, height: 5, rx: 2.5 }), fill = svg('rect', { class: 'meter', x: 8, y: 43, width: 0, height: 5, rx: 2.5 });
-        var shed = svg('text', { class: 'shed', x: BW - 2, y: -5, 'text-anchor': 'end' });
-        [t, read, track, fill, shed].forEach(function (c) { g.appendChild(c); });
-        nodeEls[id] = { g: g, read: read, fill: fill, shed: shed };
+      // Painter's order: the blocks further back (higher up) are drawn first, so nearer ones overlap them.
+      Object.keys(nodes).sort(function (p, q) { return nodes[p].y - nodes[q].y; }).forEach(function (id) {
+        var n = nodes[id], full = label(id), b = ISO.node({ id: id, kind: (HLD && HLD.KIND[id]) || id, icon: COMP[id][0], name: full, w: BW }), g = b.g;
+        g.setAttribute('class', g.getAttribute('class') + ' node' + (selected === id ? ' sel' : ''));
+        [['transform', 'translate(' + n.x + ',' + n.y + ')'], ['tabindex', 0], ['role', 'button'], ['aria-pressed', selected === id ? 'true' : 'false'], ['aria-label', full], ['data-id', id]]
+          .forEach(function (a) { g.setAttribute(a[0], a[1]); });
+        // A long name is shortened to fit the block; the chip above the canvas and the tooltip keep it whole.
+        var tip = svg('title', {}); tip.textContent = full; g.insertBefore(tip, g.firstChild);
+        nodeEls[id] = b; b.within(n.x, W);
         var start = null, moved = false;
         g.addEventListener('pointerdown', function (e) { var p = pt(e); start = { dx: p.x - n.x, dy: p.y - n.y, x: p.x, y: p.y }; moved = false; g.setPointerCapture(e.pointerId); e.preventDefault(); });
         g.addEventListener('pointermove', function (e) {
@@ -737,8 +728,8 @@
           var p = pt(e);
           if (!moved && Math.abs(p.x - start.x) + Math.abs(p.y - start.y) < 6) return;
           moved = true;
-          n.x = Math.max(0, Math.min(W - BW, p.x - start.dx)); n.y = Math.max(12, Math.min(H - BH, p.y - start.dy));
-          g.setAttribute('transform', 'translate(' + n.x + ',' + n.y + ')');
+          n.x = Math.max(0, Math.min(W - BW, p.x - start.dx)); n.y = Math.max(TOP - 12, Math.min(H - BH, p.y - start.dy));
+          g.setAttribute('transform', 'translate(' + n.x + ',' + n.y + ')'); b.within(n.x, W);
           // Move the arrows in place, so the dragged box keeps its pointer capture and a running test keeps its picture.
           Object.keys(edgeEls).forEach(function (k) { if (k.split('>').indexOf(id) >= 0) placeEdge(k); });
         });
@@ -780,7 +771,7 @@
         tile('Arriving', rate(v.offered) + ' /s'), tile('Answered', rate(v.good) + ' /s'),
         tile('Lost (goal ≤ ' + g.errors + '%)', (lost < 10 ? lost.toFixed(1) : Math.round(lost)) + '%', lost > g.errors ? 'bad' : 'good'),
         tile('p99 (goal ≤ ' + g.p99 + ' ms)', v.p99 ? Math.round(v.p99) + ' ms' : '—', v.p99 > g.p99 ? 'bad' : 'good')));
-      hud.appendChild(h('p', { class: 'muted lt-key' }, 'Moving dashes are requests: closer together means more of them. The bar in a box is how many of its slots are taken. Red means requests are being turned away, and a grey dashed arrow carries nothing. Simulated with the ',
+      hud.appendChild(h('p', { class: 'muted lt-key' }, 'Moving dots are requests: more dots, moving faster, means more traffic, and a dot that fades out at the end of an arrow was turned away. The pill above a block says how busy it is. Red means requests are being turned away, and a grey dashed arrow carries nothing. Simulated with the ',
         h('a', { href: 'https://github.com/workersio/breakscale', target: '_blank', rel: 'noopener noreferrer' }, 'Breakscale'), ' engine; the capacities are illustrative.'));
     }
     function paint(v) {
@@ -788,22 +779,22 @@
       Object.keys(v.edges).forEach(function (k) { top = Math.max(top, v.edges[k].flow); });
       Object.keys(edgeEls).forEach(function (k) {
         var e = edgeEls[k], s = v.edges[k], to = v.nodes[k.split('>')[1]];
-        var live = s && s.flow > 0, share = live ? Math.log(1 + 30 * s.flow / top) / Math.log(31) : 0;   // 0..1, compressed so small flows still show
-        e.g.setAttribute('class', 'edge ' + (live ? (to && to.shed > 0.01 * Math.max(1, to.arriving) ? 'live hurt' : 'live') : 'idle'));
-        var cycle = 30 - 20 * share;                      // heavy flow packs the dashes together
-        e.flow.style.setProperty('--on', '3');
-        e.flow.style.setProperty('--off', (cycle - 3).toFixed(1));
-        e.flow.style.setProperty('--cycle', (-cycle).toFixed(1));
-        e.flow.style.setProperty('--dur', (1.1 - 0.75 * share).toFixed(2) + 's');
+        var live = s && s.flow > 0, lost = to && to.kind !== 'client' && to.arriving > 0 ? to.shed / to.arriving : 0, hurt = live && lost > 0.01;
+        e.g.setAttribute('class', 'edge ' + (live ? (hurt ? 'live hurt' : 'live') : 'idle'));
+        // More traffic, more dots, a little faster (compressed so small flows still show); the share lost fades out.
+        e.dots = live ? { share: ISO.share(s.flow, top), lost: hurt ? lost : 0, kind: to && to.kind === 'queue' ? 'msg' : 'req' } : null;
+        dots.set(k, e.line, e.dots);
       });
       Object.keys(nodeEls).forEach(function (id) {
-        var e = nodeEls[id], n = v.nodes[id];
-        if (!n) { e.g.setAttribute('data-state', 'off'); e.read.textContent = 'no traffic'; e.fill.setAttribute('width', 0); e.shed.textContent = ''; return; }
-        var level = n.kind === 'queue' ? n.queueFill : n.busy, losing = n.shed > 0.01 * Math.max(1, n.arriving);
-        e.g.setAttribute('data-state', n.kind === 'client' ? 'src' : losing ? 'bad' : level > 0.8 ? 'warn' : 'ok');
-        e.read.textContent = n.kind === 'client' ? rate(n.arriving || v.offered) + ' /s sent' : n.kind === 'queue' ? rate(n.queued) + ' waiting' : rate(n.arriving) + ' /s · ' + Math.round(level * 100) + '%';
-        e.fill.setAttribute('width', Math.max(0, Math.min(1, level)) * (BW - 16));
-        e.shed.textContent = losing ? '−' + rate(n.shed) + ' /s' : '';
+        var b = nodeEls[id], n = v.nodes[id];
+        if (!n) { b.state('off'); b.pills([{ text: 'no traffic', tone: 'mute' }]); b.fill(0); return; }
+        var level = Math.max(0, Math.min(1, (n.kind === 'queue' ? n.queueFill : n.busy) || 0)), losing = n.shed > 0.01 * Math.max(1, n.arriving);
+        var st = n.kind === 'client' ? 'src' : losing ? 'bad' : level > 0.8 ? 'warn' : 'ok', tone = st === 'src' ? 'info' : st;
+        b.state(st); b.fill(level);
+        b.pills([
+          n.kind === 'client' ? { text: rate(n.arriving || v.offered) + ' /s sent', tone: tone } : n.kind === 'queue' ? { text: rate(n.queued) + ' waiting', bar: level, tone: tone }
+            : { text: rate(n.arriving) + ' /s · ' + Math.round(level * 100) + '%', bar: level, tone: tone },
+          losing ? { text: '−' + rate(n.shed) + ' /s turned away', tone: 'bad' } : null]);
       });
     }
 
@@ -902,16 +893,24 @@
         var ids = cols[d], rows = narrow ? Math.ceil(ids.length / 3) : 1, per = Math.ceil(ids.length / rows);
         for (var r = 0; r < rows; r++) bands.push(ids.slice(r * per, (r + 1) * per));
       });
+      // A phone canvas grows taller when there are too many bands to leave room for the arrows and pills between them.
+      if (narrow) { H = Math.max(560, TOP + 10 + (bands.length - 1) * (BH + 36) + BH); canvas.setAttribute('viewBox', '0 0 ' + W + ' ' + H); floor.setAttribute('height', H); }
       bands.forEach(function (ids, bi) {
         var along = bi / Math.max(1, bands.length - 1);
         ids.forEach(function (id, i) {
           var across = i - (ids.length - 1) / 2;
-          nodes[id] = narrow ? { x: (W - BW) / 2 + across * (BW + 8), y: 14 + along * (H - BH - 24) }
-            : { x: 10 + along * (W - BW - 20), y: (H - BH) / 2 + across * 92 };
+          nodes[id] = narrow ? { x: (W - BW) / 2 + across * (BW + 8), y: TOP + along * (H - BH - TOP - 10) }
+            : { x: 10 + along * (W - BW - 20), y: (H - BH + TOP) / 2 + across * (BH + 30) };
         });
       });
       // A crowded design can give its own positions for the wide canvas, where the layered layout would hide arrows.
-      if (!narrow && spec.layout) Object.keys(spec.layout).forEach(function (id) { if (nodes[id]) nodes[id] = { x: spec.layout[id][0], y: spec.layout[id][1] }; });
+      // Those positions were drawn for flat boxes, so they are spread out a little for the taller blocks and the pills over
+      // them, and the canvas grows to fit.
+      if (!narrow && spec.layout) {
+        var k = (BH + 32) / 92, low = 0;
+        Object.keys(spec.layout).forEach(function (id) { if (nodes[id]) { nodes[id] = { x: spec.layout[id][0], y: TOP + 6 + spec.layout[id][1] * k }; low = Math.max(low, nodes[id].y + BH); } });
+        H = Math.max(440, Math.ceil(low + 10)); canvas.setAttribute('viewBox', '0 0 ' + W + ' ' + H); floor.setAttribute('height', H);
+      }
       spec.edges.forEach(function (e) { edges[e[0] + '>' + e[1]] = 1; });
       draw();
       out.appendChild(feedback(true, canSim ? 'This is one reference design. Run the load test to watch it carry the traffic.' : 'This is one reference design.'));
@@ -921,7 +920,7 @@
     el.appendChild(hint); el.appendChild(pal); el.appendChild(h('div', { class: 'canvaswrap' }, canvas));
     el.appendChild(h('div', { class: 'row' }, runBtn, revealBtn));
     el.appendChild(hud); el.appendChild(out);
-    nodes[spec.required[0]] = { x: 8, y: 16 };
+    nodes[spec.required[0]] = { x: 8, y: TOP };
     setBusy(false); draw();
     // The canvas is sized once, for a phone or for a desktop. If the window later crosses that line (a rotated phone,
     // a resized window) the drawing would only shrink until its labels cannot be read, so it is laid out again:
@@ -938,14 +937,15 @@
         return { of: lane, count: n + 1 };
       }
       var along = wasNarrow ? lanes('y', BH / 2) : lanes('x', oldBW / 2), across = wasNarrow ? lanes('x', oldBW / 2) : lanes('y', BH / 2);
-      narrow = nowNarrow; W = narrow ? 360 : 760; H = narrow ? 560 : 440; BW = narrow ? 112 : 120;
+      narrow = nowNarrow; W = narrow ? 360 : 760; H = narrow ? 560 : 440; BW = narrow ? 112 : 120; BH = ISO.dims(BW).h;
       canvas.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+      floor.setAttribute('width', W); floor.setAttribute('height', H);
       var seen = {}, clash = ids.some(function (id) { var k = along.of[id] + ':' + across.of[id]; if (seen[k]) return true; seen[k] = 1; return false; });
       var fits = narrow ? along.count * (BH + 10) <= H - 12 && across.count * (BW + 8) <= W + 8 : along.count * (BW + 8) <= W + 8 && across.count * (BH + 10) <= H - 12;
       function at(i, n, lo, hi) { return n < 2 ? (lo + hi) / 2 : lo + i * (hi - lo) / (n - 1); }
       if (!clash && fits) ids.forEach(function (id) {
         var a = along.of[id], c = across.of[id];
-        nodes[id] = narrow ? { x: at(c, across.count, 0, W - BW), y: at(a, along.count, 12, H - BH) } : { x: at(a, along.count, 0, W - BW), y: at(c, across.count, 12, H - BH) };
+        nodes[id] = narrow ? { x: at(c, across.count, 0, W - BW), y: at(a, along.count, TOP, H - BH) } : { x: at(a, along.count, 0, W - BW), y: at(c, across.count, TOP, H - BH) };
       });
       else {   // too many lanes for the new shape: fall back to a plain grid in reading order
         var order = ids.slice().sort(function (p, q) { return along.of[p] - along.of[q] || across.of[p] - across.of[q]; });
@@ -1133,6 +1133,7 @@
     setMission(); render(false);
   };
 
+  L.SIMS = SIMS;   // js/iso.js reads each simulator's numbers to draw its scene
   L.mount = function (el, spec, ctx) { clear(el); L[spec.type](el, spec, ctx); };
   L.PASS = 0.7;   // the score a lab needs to count as passed
   L.NAMES = { sort: 'Sorting drill', order: 'Sequence puzzle', pick: 'Choose wisely', api: 'API builder', diagram: 'Diagram builder', estimate: 'Estimation drill', sim: 'Simulator' };
