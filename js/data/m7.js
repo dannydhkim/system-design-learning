@@ -62,7 +62,74 @@
         ['Nearest-neighbour lookup from the user embedding', 0], ['Read the user\'s last 100 actions from the online store', 0], ['GPU heavy ranker scores the 500 retrieved candidates', 0], ['No two items from the same creator in a row', 0],
         ['Validate and dedupe action events read from Kafka', 1], ['Join served features to clicks by request ID', 1], ['Push the embeddings touched in the last minute to serving', 1],
         ['Daily snapshot of the training parameter servers', 2], ['Re-embed the catalogue and rebuild the ANN index', 2], ['Precompute a fallback list for each user off-peak', 2], ['Replay two weeks of logs to compare two models', 2]
-      ] }
+      ] },
+      { type: 'diagram', brief: 'Draw both paths at the 3,500-a-second peak: a feed load that retrieves from several sources at once, reads fresh features and ranks on GPUs; a first load for a brand-new user with no history yet; and the event batches that flow back into features and training data.',
+        labels: { gateway: 'API gateway', app: 'Feed service', index: 'ANN index (two-tower embeddings)', cache: 'Popular and precomputed lists', features: 'Online feature store (last 100 actions)', ranker: 'Heavy ranker (GPU)', queue: 'Event stream (Kafka)', worker: 'Stream job (dedupe, features, join)', warehouse: 'Training examples and logs' },
+        required: ['client', 'gateway', 'app', 'index', 'cache', 'features', 'ranker', 'queue', 'worker', 'warehouse'],
+        edges: [['client', 'gateway'], ['gateway', 'app'], ['app', 'index'], ['app', 'cache'], ['app', 'features'], ['app', 'ranker'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'features'], ['worker', 'warehouse']],
+        layout: { client: [10, 150], gateway: [165, 150], app: [320, 150], index: [480, 10], cache: [630, 10], ranker: [630, 150], features: [480, 150], queue: [320, 310], worker: [480, 310], warehouse: [630, 310] },
+        why: {
+          gateway: 'Checks who is calling and spreads feed loads and event batches over the feed service fleet.',
+          app: 'Calls the retrieval sources in parallel, so retrieval costs the slowest source, then reads features, has the ranker score about 500 candidates, re-ranks, and tags the page with a request ID.',
+          index: 'Nearest-neighbour search over item embeddings, from the user\'s embedding, in a few milliseconds. It cuts ten million items to a few hundred.',
+          cache: 'Popular lists and lists precomputed off-peak. One retrieval source for everyone, the whole feed for a brand-new user with no embedding yet, and the fallback when the ranker is in trouble.',
+          features: 'The user\'s last 100 actions and other fresh values, read in a few milliseconds. The stream job keeps it current within seconds.',
+          ranker: 'The heavy model on a GPU fleet. It only ever sees the few hundred candidates retrieval found.',
+          queue: 'Event batches are accepted with a 202 and kept, so the feed request never waits for the feature or training work.',
+          worker: 'Validates and dedupes events, updates recent-action features, and joins served features to the actions that follow by request ID into training examples.',
+          warehouse: 'Where joined training examples and logs land, for incremental model updates and offline evaluation. Built for large scans, not for request-time lookups.'
+        },
+        decoys: {
+          search: 'Retrieval here is by embedding similarity in the ANN index. Nobody asked for keyword search.',
+          ws: 'The app asks for a feed when it opens and posts its events back. Nothing is pushed to it.'
+        },
+        sim: {
+          load: '3,500 requests a second at peak: 3,300 feed loads from users with a history, 200 first loads from brand-new users (an assumption), and 3,500 event batches, one per feed load, carrying the impressions and actions that followed.',
+          scale: 10,
+          goals: { errors: 1, p99: 250 },
+          flows: [
+            { label: 'Feed loads', rps: 3300, needs: ['index', 'cache', 'features', 'ranker'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'index'], ['app', 'cache'], ['app', 'features'], ['app', 'warehouse', { instead: 'features' }], ['app', 'ranker']] },
+            { label: 'First loads from new users', rps: 200, needs: ['cache'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'cache']] },
+            { label: 'Event batches', rps: 3500, needs: ['features', 'warehouse'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'queue'], ['app', 'warehouse', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'features'], ['worker', 'warehouse']] }
+          ],
+          parts: {
+            gateway: { cfg: { capacity: 512, serviceMs: 1, queueLimit: 1024, rateLimitRps: 10000, burst: 10000, authFailRate: 0 } },
+            app: { cfg: { instances: 12, capacity: 16, serviceMs: 4, serviceCv: 0.5, queueLimit: 128 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of it spreads users over the fleet, so they can only reach one server.', fullWhy: 'A feed load holds a slot for as long as the slowest thing it calls takes to answer.' },
+            index: { cfg: { capacity: 32, serviceMs: 8, serviceCv: 0.4, queueLimit: 128 } },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 1, queueLimit: 256 } },
+            features: { cfg: { capacity: 64, serviceMs: 3, serviceCv: 0.4, queueLimit: 256 } },
+            ranker: { cfg: { instances: 8, capacity: 4, serviceMs: 50, serviceCv: 0.3, queueLimit: 64 }, fullWhy: 'Each request holds a GPU slot for about 50 ms. Scoring more candidates, or losing replicas, fills the fleet.' },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 6, capacity: 16, serviceMs: 20, serviceCv: 0.6 } },
+            warehouse: { cfg: { capacity: 40, serviceMs: 60, serviceCv: 0.7, queueLimit: 256, lockMs: 0 }, fullWhy: 'A warehouse is built for large scans, not for thousands of small reads and writes a second. Request-time work belongs in the online store and the stream.' }
+          },
+          needWhy: {
+            index: 'Without retrieval the ranker would have to score all ten million items for every request.',
+            cache: 'A brand-new user has no embedding and no history, so their first feed has to come from popular or precomputed lists.',
+            features: 'The ranker needs fresh features from a store that answers in milliseconds, and the stream job has to keep that store current.',
+            ranker: 'Nothing has put the candidates in order.',
+            warehouse: 'The model learns from joined training examples. Without the events landing here there is nothing to update it with.'
+          },
+          bad: {
+            'client>ranker': 'Clients never call the model directly: the feed service has to retrieve candidates and read features first.',
+            'client>features': 'Clients never read the feature store directly.',
+            'client>index': 'Clients never query the ANN index directly.',
+            'client>queue': 'Clients post events to the API, which checks them before they go on the stream.',
+            'gateway>ranker': 'The gateway checks who is calling and forwards the request. It does not run models.',
+            'index>ranker': 'The feed service merges every retrieval source before ranking, so the index answers the feed service, not the ranker.',
+            'ranker>warehouse': 'Nothing on the request path reads the warehouse: it is far too slow for a 250 ms budget.'
+          },
+          traps: [
+            { name: 'no popular or precomputed lists: new users get nothing', drop: ['cache'] },
+            { name: 'no ANN index: nothing narrows the catalogue', drop: ['index'] },
+            { name: 'features read from the warehouse at request time', drop: ['features'], wire: [['app', 'warehouse']] },
+            { name: 'events written to the warehouse inside the request', drop: ['queue', 'worker'], wire: [['app', 'warehouse']] },
+            { name: 'no gateway in front of the fleet', drop: ['gateway'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
