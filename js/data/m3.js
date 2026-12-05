@@ -56,7 +56,62 @@
         ['A payload that makes the handler throw on every attempt', 1], ['Keep failed messages to inspect and redrive after a fix', 1], ['An alarm that a deploy has started rejecting messages', 1],
         ['A standard queue hands out the same message twice', 2], ['Make a redelivered "charge order 42" message harmless', 2],
         ['Price updates for one product must apply in sequence', 3], ['Run 1,000 customers in parallel, each kept in order', 3]
-      ] }
+      ] },
+      { type: 'diagram', brief: 'Draw a photo upload service at the rate you just sized a fleet for: 600 uploads a second, each stored and answered at once, with its thumbnails made by workers that run 4 jobs at once and take 0.5 s a job. Clients check back to see when their thumbnails are ready.',
+        labels: { lb: 'Load balancer', app: 'Upload API', blob: 'Photo storage (originals, thumbnails)', db: 'Photo database', queue: 'Resize job queue', worker: 'Resize workers' },
+        required: ['client', 'lb', 'app', 'blob', 'db', 'queue', 'worker'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'blob'], ['app', 'db'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'blob'], ['worker', 'db']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], db: [480, 30], blob: [630, 170], queue: [320, 320], worker: [480, 320] },
+        why: {
+          lb: 'Spreads uploads and status checks over the Upload API fleet.',
+          app: 'Stores the original, records the photo as processing, puts one resize job on the queue and answers at once. It never waits for a thumbnail.',
+          blob: 'Holds each original and the thumbnails made from it.',
+          db: 'One row per photo with its state, so a status check can say whether the thumbnails are ready.',
+          queue: 'Holds each resize job until a worker takes it. A received job is only hidden, not deleted, so a job whose worker dies comes back for another one.',
+          worker: 'Takes a job, reads the original, writes the thumbnails, marks the photo ready and only then deletes the job. Sized from the backlog: 600 jobs a second at 4 jobs of 0.5 s each per worker is about 108 workers at 70% busy.'
+        },
+        decoys: {
+          stream: 'A log keeps every message so that readers can go back over it. Each resize job is done once, by one worker, and then deleted, which is what a work queue is for.',
+          topic: 'A topic gives every subscription its own copy of each message. A resize job should go to exactly one worker.'
+        },
+        sim: {
+          load: '600 uploads a second, as in the estimate, plus 400 status checks a second (an assumption). Making one photo\'s thumbnails holds a worker slot for about 0.5 s, and each worker runs 4 jobs at once, so the fleet is the 108 workers you sized. That the job is a photo resize is an assumption.',
+          scale: 2,
+          goals: { errors: 1, p99: 200 },
+          flows: [
+            { label: 'Photo uploads', rps: 600, needs: ['blob', 'db', 'worker'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'blob'], ['app', 'db'], ['app', 'queue'], ['app', 'worker', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'blob'], ['worker', 'db']] },
+            { label: 'Status checks', rps: 400, needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 6, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the clients over the fleet, so every upload and status check lands on one server however many you run.', fullWhy: 'An upload holds its slot until everything it called has answered. Is it waiting for something slow?' },
+            blob: { cfg: { capacity: 256, serviceMs: 20, serviceCv: 0.4, queueLimit: 1024, prefixRps: 0 } },
+            db: { cfg: { capacity: 32, serviceMs: 4, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 54, capacity: 4, serviceMs: 500, serviceCv: 0.4, queueLimit: 64 }, fullWhy: 'Each resize holds a worker slot for about half a second. The fleet is sized to stay about 70% busy at 600 jobs a second.' }
+          },
+          needWhy: {
+            blob: 'The original and its thumbnails have to be stored somewhere that can hold large files.',
+            db: 'A status check needs a record of each photo and whether its thumbnails are ready.',
+            worker: 'Something has to take each job off the queue and make the thumbnails.'
+          },
+          bad: {
+            'client>queue': 'Clients never put jobs on the queue themselves: the Upload API checks the upload and stores the original first.',
+            'client>worker': 'Clients never call the workers. They upload to the API and check back later.',
+            'lb>worker': 'Workers are not behind the load balancer. They pull jobs from the queue at their own pace.',
+            'lb>queue': 'A load balancer spreads requests. It does not create jobs.',
+            'queue>blob': 'A queue only holds jobs. The workers do the reading and writing.',
+            'queue>db': 'A queue only holds jobs. The workers record the result.'
+          },
+          traps: [
+            { name: 'resizing inside the request: the API calls the workers and waits', drop: ['queue'], wire: [['app', 'worker']] },
+            { name: 'job queue that nothing reads', drop: ['worker'] },
+            { name: 'no queue and no workers: thumbnails are never made', drop: ['queue', 'worker'] },
+            { name: 'no load balancer in front of the Upload API', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -117,7 +172,59 @@
         ['Events for one customer go to one partition by key', 0], ['Consumers beyond the partition count sit idle', 0], ['Adding partitions remaps hash(key) % N', 0],
         ['Producer ID and sequence numbers drop resent batches', 1], ['Offsets committed in the same transaction as the output', 1], ['Committing offsets before processing risks losing messages', 1],
         ['A watermark says no more events at or before time t', 2], ['Session windows close after a gap of inactivity', 2], ['An idle partition holds back event time', 2], ['Allowed lateness keeps window state open for stragglers', 2]
-      ] }
+      ] },
+      { type: 'diagram', brief: 'Draw an account activity service at the ingress you just sized: 45,000 account events a second, kept in order per account in a log that the stream job can reread, and 20,000 balance reads a second answered from the state that job builds.',
+        labels: { lb: 'Load balancer', app: 'Accounts API', stream: 'Account event log (keyed by account ID)', worker: 'Stream job (balances, window totals)', db: 'State store (balances, windows)' },
+        required: ['client', 'lb', 'app', 'stream', 'worker', 'db'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'stream'], ['stream', 'worker'], ['worker', 'db'], ['app', 'db']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], db: [630, 170], stream: [320, 320], worker: [480, 320] },
+        why: {
+          lb: 'Spreads events and balance reads over the Accounts API fleet.',
+          app: 'Appends each event to the log with the account ID as its key, and answers balance reads from the state store. It never computes a balance itself.',
+          stream: 'An append-only log in 48 partitions. The key sends every event for an account to one partition, so they stay in order, and events stay after they are read, so a reader can rewind and read them again.',
+          worker: 'One consumer per partition at most, so the 48 partitions cap how many can share the work. It folds each event into the account\'s balance and window totals and upserts them by key, so a replay overwrites rather than counts twice.',
+          db: 'The current balance and the window totals, derived from the log. If the job had a bug, this state can be thrown away and rebuilt by replaying the log.'
+        },
+        decoys: {
+          queue: 'A work queue deletes each message once a consumer has processed it. Nothing is left to replay after a bug fix, and order is not kept per account.'
+        },
+        sim: {
+          load: '45,000 events a second, the ingress from the estimate, in 48 partitions as in the design above, plus 20,000 balance reads a second (an assumption). Folding one event into its account\'s state takes about 10 ms (an assumption).',
+          scale: 100,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Account events', rps: 45000, needs: ['stream', 'worker', 'db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'stream'], ['app', 'queue', { instead: 'stream' }], ['app', 'db', { instead: ['stream', 'queue'] }], ['stream', 'worker'], ['queue', 'worker'], ['worker', 'db']] },
+            { label: 'Balance reads', rps: 20000, needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 4, serviceMs: 8, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the clients over the fleet, so every event and read lands on one server however many you run.' },
+            stream: { cfg: { capacity: 256, serviceMs: 1, serviceCv: 0.2, queueLimit: 20000, partitions: 48 } },
+            worker: { cfg: { instances: 6, capacity: 8, serviceMs: 10, serviceCv: 0.5, queueLimit: 64 } },
+            db: { cfg: { capacity: 32, serviceMs: 4, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            queue: { cfg: { queueLimit: 20000 } }
+          },
+          needWhy: {
+            stream: 'Events have to land in an ordered log that keeps them after they are read. Without it there is nothing to replay when the job is fixed, and nothing for a new reader to start from.',
+            worker: 'Something has to read the log and fold the events into balances and window totals.',
+            db: 'The balances and window totals have to be kept somewhere that a read can fetch in milliseconds.'
+          },
+          bad: {
+            'client>stream': 'Clients send events to the Accounts API, which checks them and sets the key before they are appended.',
+            'client>db': 'Clients never read the state store directly.',
+            'lb>stream': 'A load balancer spreads requests. It does not append to the log.',
+            'stream>db': 'A log does not compute anything. A consumer has to read it and build the state.',
+            'app>worker': 'The API appends to the log and moves on. The stream job reads the log at its own pace.'
+          },
+          traps: [
+            { name: 'balances updated inside the request, with no log to replay', drop: ['stream', 'worker'], wire: [['app', 'db']] },
+            { name: 'event log that nothing reads', drop: ['worker'] },
+            { name: 'a work queue instead of a log', drop: ['stream'], add: ['queue'], wire: [['app', 'queue'], ['queue', 'worker']] },
+            { name: 'no load balancer in front of the Accounts API', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -177,7 +284,73 @@
         ['Redis Pub/Sub for billing, since it has the lowest latency', false, 'It is at-most-once: a disconnected subscriber loses messages.'],
         ['One ordering key for every event, so that totals stay consistent', false, 'One key caps publishing at 1 MBps and removes all parallelism.'],
         ['Add the email subscription next month; it will pick up earlier events', false, 'A new subscription starts empty; it gets earlier messages only if topic retention is on and it seeks back.']
-      ] }
+      ] },
+      { type: 'diagram', brief: 'Draw an order service that publishes each order event once while billing and email each get their own copy: 2,000 orders a second, with an email sender far slower than billing that must never hold billing, or the order, up.',
+        labels: { lb: 'Load balancer', app: 'Order service', db: 'Orders DB', topic: 'Order events topic', queue: 'Billing subscription (queue)', worker: 'Billing consumers', db2: 'Billing DB', cache: 'Email subscription (queue)', app2: 'Email sender' },
+        required: ['client', 'lb', 'app', 'db', 'topic', 'queue', 'worker', 'db2', 'cache', 'app2'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'db'], ['app', 'topic'], ['topic', 'queue'], ['queue', 'worker'], ['worker', 'db2'], ['topic', 'cache'], ['cache', 'app2']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 190], db: [320, 40], topic: [480, 190], queue: [480, 40], worker: [630, 40], db2: [630, 190], cache: [480, 330], app2: [630, 330] },
+        why: {
+          lb: 'Spreads orders over the order service fleet.',
+          app: 'Stores the order, publishes one OrderPlaced event to the topic and answers. It does not know or care who is subscribed.',
+          db: 'The order service\'s own record of each order.',
+          topic: 'Delivers every event to every subscription. Adding a third consumer later means adding a subscription, not changing the order service.',
+          queue: 'Billing\'s own buffer, with its own backlog and acknowledgements. Its events wait here whatever email is doing.',
+          worker: 'Billing\'s consumers share the billing subscription, so each event is handled by one of them. They dedupe on the event ID, because delivery is at least once.',
+          db2: 'Billing\'s own database, written from the events.',
+          cache: 'Email\'s own buffer. When the sender falls behind or is down, its events wait here instead of being dropped.',
+          app2: 'Pulls from the email subscription at its own pace and sends one email per order.'
+        },
+        decoys: {
+          cdn: 'Order events go to services inside the company, one copy per subscription. There is nothing for an edge cache to serve.'
+        },
+        sim: {
+          load: '2,000 orders a second (an assumption). Recording an event takes billing about 20 ms and sending an email takes about 300 ms (both assumptions), so the email sender runs far more slots than billing.',
+          scale: 4,
+          goals: { errors: 1, p99: 200 },
+          flows: [
+            { label: 'Orders placed', rps: 2000, needs: ['db', 'topic', 'queue', 'worker', 'db2', 'cache', 'app2'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'topic'],
+                ['app', 'queue', { instead: 'topic' }], ['app', 'worker', { instead: ['topic', 'queue'] }], ['app', 'app2', { instead: ['topic', 'cache'] }],
+                ['topic', 'queue'], ['topic', 'cache'], ['topic', 'worker', { instead: 'queue' }], ['topic', 'app2', { instead: 'cache' }],
+                ['queue', 'worker'], ['queue', 'app2'], ['worker', 'db2'], ['cache', 'app2']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 4, serviceMs: 10, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the orders over the fleet, so they all land on one server however many you run.', fullWhy: 'An order holds its slot until everything it called has answered. Is it waiting for a subscriber?' },
+            db: { cfg: { capacity: 32, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            topic: { cfg: { capacity: 256, serviceMs: 0.5, serviceCv: 0.2, queueLimit: 1024 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 4, capacity: 8, serviceMs: 20, serviceCv: 0.5, queueLimit: 64 } },
+            db2: { cfg: { capacity: 32, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            cache: { kind: 'queue', cfg: { queueLimit: 20000 } },
+            app2: { kind: 'worker', cfg: { instances: 30, capacity: 8, serviceMs: 300, serviceCv: 0.4, queueLimit: 64 }, fullWhy: 'Each email holds a sender slot for about 300 ms. Anything that waits on the sender inherits that delay.' }
+          },
+          needWhy: {
+            db: 'The order has to be stored before it is announced.',
+            topic: 'Billing and email each need every order event. A topic hands each subscription its own copy; consumers attached to one queue share its messages, so each event would reach only one of them.',
+            queue: 'Billing needs a subscription queue of its own, so that its events wait for it whatever email is doing.',
+            worker: 'Something has to take billing\'s events off its subscription and record them.',
+            db2: 'Billing records each order in its own database.',
+            cache: 'The email sender is slow and is sometimes down. Without a subscription queue of its own, events pushed at it while it is busy or down are lost: SNS gives up on an HTTP endpoint within an hour unless a dead-letter queue is attached.',
+            app2: 'Something has to take events off the email subscription and send the emails.'
+          },
+          bad: {
+            'client>topic': 'Clients place orders with the order service. Only the service that owns the order publishes its event.',
+            'client>db': 'Clients never touch the orders database directly.',
+            'app>db2': 'The order service never writes billing\'s database. Billing records what it needs from the event.',
+            'lb>topic': 'A load balancer spreads requests. It does not publish events.',
+            'topic>db2': 'A topic only delivers events. Billing\'s consumers do the writing.',
+            'queue>cache': 'Each subscription is fed by the topic. Chaining one queue into another puts email behind billing again.'
+          },
+          traps: [
+            { name: 'the order service calls billing and email itself and waits', drop: ['topic', 'queue', 'cache'], wire: [['app', 'worker'], ['app', 'app2']] },
+            { name: 'one shared queue: billing and email take turns with each event', drop: ['topic', 'cache'], wire: [['app', 'queue'], ['queue', 'app2']] },
+            { name: 'email pushed straight to the sender, with no subscription queue of its own', drop: ['cache'], wire: [['topic', 'app2']] },
+            { name: 'billing subscription that nothing reads', drop: ['worker'] },
+            { name: 'no load balancer in front of the order service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -279,11 +452,77 @@
     ],
     explain: ['Explain CQRS: what is separated, how the read side is kept up to date, and when you would not use it.', ['A write model for commands and business rules; read models shaped for queries', 'Projections fed by events or CDC, with an outbox rather than a dual write, and idempotent consumers', 'Read models lag; read-your-writes by reading the write side or waiting for a sequence number', 'How it differs from read replicas and from event sourcing', 'Not worth it for simple CRUD domains']],
     duck: ['Why not keep one table and add indexes for the slow queries?', 'If the read side is behind, how do I know my change went through?'],
-    lab: { type: 'sort', brief: 'Where does each piece belong in a CQRS system?', buckets: ['Write model (commands)', 'Read model (queries)', 'Keeping them in sync'], items: [
-      ['Reject "book room" when the room is already taken', 0], ['A denormalised order-history document for each customer', 1], ['An outbox row written in the same transaction as the order', 2],
-      ['A search index with facets for browsing products', 1], ['An optimistic concurrency check on the aggregate\'s version', 0], ['A CDC connector reading the database\'s log', 2],
-      ['Normalised tables guarded by foreign keys', 0], ['A projector that skips events it has already applied', 2], ['A view dropped and rebuilt after its schema changes', 1],
-      ['Checking that an order stays under the credit limit', 0], ['A leaderboard kept as a sorted set in Redis', 1], ['An alert when a projection falls 30 s behind', 2]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Where does each piece belong in a CQRS system?', buckets: ['Write model (commands)', 'Read model (queries)', 'Keeping them in sync'], items: [
+        ['Reject "book room" when the room is already taken', 0], ['A denormalised order-history document for each customer', 1], ['An outbox row written in the same transaction as the order', 2],
+        ['A search index with facets for browsing products', 1], ['An optimistic concurrency check on the aggregate\'s version', 0], ['A CDC connector reading the database\'s log', 2],
+        ['Normalised tables guarded by foreign keys', 0], ['A projector that skips events it has already applied', 2], ['A view dropped and rebuilt after its schema changes', 1],
+        ['Checking that an order stays under the credit limit', 0], ['A leaderboard kept as a sorted set in Redis', 1], ['An alert when a projection falls 30 s behind', 2]
+      ] },
+      { type: 'diagram', brief: 'Draw an order system with separate write and read models: 400 order commands a second against the write model, and 3,600 queries a second, searches and order-history pages, answered from read models that projectors keep up to date from the change log.',
+        labels: { lb: 'Load balancer', app: 'Order service (commands)', db: 'Orders DB (write model, outbox)', stream: 'Change log (CDC from the outbox)', worker: 'Projectors', search: 'Order search index (read model)', db2: 'Order history (read model)', app2: 'Query service' },
+        required: ['client', 'lb', 'app', 'db', 'stream', 'worker', 'search', 'db2', 'app2'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'db'], ['db', 'stream'], ['stream', 'worker'], ['worker', 'search'], ['worker', 'db2'], ['lb', 'app2'], ['app2', 'search'], ['app2', 'db2']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 40], db: [480, 40], stream: [630, 40], worker: [630, 190], app2: [320, 330], search: [480, 330], db2: [630, 330] },
+        why: {
+          lb: 'Sends commands to the order service and queries to the query service, each its own fleet scaled for its own load.',
+          app: 'Runs each command through validation and the business rules, then commits the order and an outbox row in one transaction.',
+          db: 'The normalised system of record. It only takes commands, so it is sized for writes, not for every page view.',
+          stream: 'Change data capture reads the outbox from the database\'s log, so an event exists exactly when the commit does. A crash cannot leave a change that is never announced.',
+          worker: 'Reads the change log and updates each read model. Each projector records the last sequence number it applied and skips anything older, because events can arrive twice.',
+          search: 'Orders shaped for searching and filtering. It can be dropped and rebuilt from the source.',
+          db2: 'One document per customer with their order history, ready to return as it is.',
+          app2: 'Answers queries from the read models. It holds no business rules and never touches the write model.'
+        },
+        decoys: {
+          replica: 'A read replica keeps the write model\'s schema and serves the same queries. These pages need a search index and a document per customer, shapes the write model does not have.'
+        },
+        sim: {
+          load: '400 commands a second, 2,400 searches a second and 1,200 order-history page loads a second (all assumptions). The write database takes about 3,200 requests a second (an assumption): far more than the commands need, but less than commands and queries together.',
+          scale: 8,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Order commands', rps: 400, needs: ['db', 'stream', 'worker', 'search', 'db2'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['db', 'stream'], ['stream', 'worker'], ['worker', 'search'], ['worker', 'db2'], ['app', 'search'], ['app', 'db2']] },
+            { label: 'Order searches', rps: 2400, needs: ['search'],
+              hops: [['client', 'lb'], ['client', 'app2', { instead: 'lb' }], ['lb', 'app2'], ['app2', 'search'], ['app2', 'db', { instead: 'search' }]] },
+            { label: 'Order-history page loads', rps: 1200, needs: ['db2'],
+              hops: [['client', 'lb'], ['client', 'app2', { instead: 'lb' }], ['lb', 'app2'], ['app2', 'db2'], ['app2', 'db', { instead: 'db2' }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 4, capacity: 8, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 } },
+            db: { cfg: { capacity: 4, serviceMs: 10, serviceCv: 0.5, queueLimit: 64, lockMs: 0 }, fullWhy: 'The write model is sized for 400 commands a second. Every search and history page that reads it adds load it was never built for.' },
+            stream: { cfg: { capacity: 256, serviceMs: 1, serviceCv: 0.2, queueLimit: 20000, partitions: 8 } },
+            worker: { cfg: { instances: 2, capacity: 8, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 } },
+            search: { cfg: { capacity: 32, serviceMs: 8, serviceCv: 0.5, queueLimit: 128, readFraction: 0.85, indexMs: 20 } },
+            db2: { cfg: { capacity: 16, serviceMs: 4, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            app2: { cfg: { instances: 8, capacity: 4, serviceMs: 4, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the queries over the fleet, so they all land on one server however many you run.' }
+          },
+          needWhy: {
+            db: 'Every command has to commit to the system of record.',
+            stream: 'Changes have to reach the read models through a log fed from the commit itself, such as an outbox row read by CDC. Publishing from the service as a second step is a dual write: a crash between the two leaves a read model that never hears of the change.',
+            worker: 'Something has to read the change log and apply each change to the read models.',
+            search: 'Searches need a model shaped for searching, kept up to date from the changes.',
+            db2: 'History pages need one document per customer, kept up to date from the changes.'
+          },
+          bad: {
+            'app>stream': 'Publishing the event from the service after the commit is a dual write. A crash between the two leaves a change that is never announced. Let CDC read the outbox from the database\'s log instead.',
+            'client>db': 'Clients never touch the write model directly.',
+            'client>search': 'Clients query through the query service.',
+            'app2>db': 'Queries read the read models. Sending them to the write model loads it with traffic it was not sized for.',
+            'app2>stream': 'The query service only reads. It never publishes changes.',
+            'stream>search': 'A log does not apply anything. A projector has to read it and write the read model.',
+            'lb>db': 'A load balancer spreads requests. It does not query databases.'
+          },
+          traps: [
+            { name: 'queries run on the write database', cut: [['app2', 'search'], ['app2', 'db2']], wire: [['app2', 'db']] },
+            { name: 'read models that are never updated: no projectors', drop: ['worker'] },
+            { name: 'the command service writes the read models itself (a dual write)', drop: ['stream', 'worker'], wire: [['app', 'search'], ['app', 'db2']] },
+            { name: 'the change event published by the service after the commit', cut: [['db', 'stream']], wire: [['app', 'stream']] },
+            { name: 'no load balancer in front of the two services', drop: ['lb'], wire: [['client', 'app'], ['client', 'app2']] }
+          ]
+        } }
     ] }
   });
 
@@ -328,14 +567,83 @@
     ],
     explain: ['Explain how you would keep an order, its stock reservation and its payment consistent across three services without a distributed transaction.', ['Why not 2PC: prepared participants hold locks and block on the coordinator; some stores cannot join', 'A saga: local transactions with semantic compensations, run backwards on failure', 'Steps ordered around a pivot: compensable, pivot, retryable', 'Choreography vs orchestration, and when each fits', 'No isolation (semantic locks); idempotent steps; an outbox for state plus message']],
     duck: ['If a later step fails, why can\'t the database just roll everything back?', 'What happens if the undo step fails as well?'],
-    lab: { type: 'order', brief: 'An orchestrated checkout saga runs: create order, reserve stock, charge card. The card is declined, and completed steps are compensated in reverse order. Put the events in order.', items: [
-      'The client POSTs /orders and the orchestrator starts the saga',
-      'Order service creates the order in state PENDING',
-      'Inventory service reserves the items',
-      'Payment service tries to charge the card, and it is declined',
-      'Inventory service releases the reservation (compensation)',
-      'Order service marks the order REJECTED (compensation)',
-      'The client polls GET /orders/{id} and sees REJECTED'
+    lab: { type: 'seq', parts: [
+      { type: 'order', brief: 'An orchestrated checkout saga runs: create order, reserve stock, charge card. The card is declined, and completed steps are compensated in reverse order. Put the events in order.', items: [
+        'The client POSTs /orders and the orchestrator starts the saga',
+        'Order service creates the order in state PENDING',
+        'Inventory service reserves the items',
+        'Payment service tries to charge the card, and it is declined',
+        'Inventory service releases the reservation (compensation)',
+        'Order service marks the order REJECTED (compensation)',
+        'The client polls GET /orders/{id} and sees REJECTED'
+      ] },
+      { type: 'diagram', brief: 'Draw a two-service checkout saga run by events, with no transaction spanning the services: 300 checkouts a second, each creating a PENDING order and then charging the card in the payment service. About 1 in 20 cards is declined, and the order service compensates by rejecting the order.',
+        labels: { lb: 'Load balancer', app: 'Order service (API)', db: 'Orders DB', queue: 'Order events (from the outbox)', worker: 'Payment service', psp: 'Card network', db2: 'Payments DB', stream: 'Payment events (from the outbox)', app2: 'Order service (event handler)' },
+        required: ['client', 'lb', 'app', 'db', 'queue', 'worker', 'psp', 'db2', 'stream', 'app2'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'db'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'psp'], ['worker', 'db2'], ['worker', 'stream'], ['stream', 'app2'], ['app2', 'db']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 190], db: [480, 40], queue: [480, 190], worker: [630, 190], psp: [630, 40], db2: [630, 330], stream: [480, 330], app2: [320, 330] },
+        why: {
+          lb: 'Spreads checkouts over the order service fleet.',
+          app: 'Step one, a local transaction: creates the order as PENDING with an outbox row, then answers. The client polls the order until it leaves PENDING.',
+          db: 'The order service\'s own database. PENDING acts as a semantic lock: other requests see the order is not final and must respect that.',
+          queue: 'Carries OrderCreated from the order service\'s outbox to the payment service, so the event goes out if and only if the order committed.',
+          worker: 'Step two, the pivot: charges the card and records the charge in its own database, with the outcome event in the same transaction. It dedupes on the order ID, because an event can arrive twice.',
+          psp: 'Where the card is actually charged. Slow, outside your control, and it declines some cards.',
+          db2: 'The payment service\'s own database. Nothing outside the payment service writes to it.',
+          stream: 'Carries PaymentSucceeded or PaymentDeclined back to the order service.',
+          app2: 'Marks the order CONFIRMED, or on a decline runs the compensation, a new business action that marks it REJECTED. It never restores old values, and it dedupes too.'
+        },
+        decoys: {
+          cache: 'The PENDING order is the saga\'s progress and must survive a crash. It belongs in the order service\'s database, not in a cache that can evict it.'
+        },
+        sim: {
+          load: '300 checkouts a second, 285 paid and 15 declined (both assumptions). The card network answers in about 300 ms (an assumption), which is why nothing on the checkout request waits for it.',
+          scale: 2,
+          goals: { errors: 1, p99: 200 },
+          flows: [
+            { label: 'Checkouts that are paid', rps: 285, needs: ['db', 'worker', 'psp', 'db2', 'stream', 'app2'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'queue'], ['app', 'psp', { instead: 'queue' }], ['app', 'db2', { instead: 'queue' }],
+                ['queue', 'worker'], ['worker', 'psp'], ['worker', 'db2'], ['worker', 'stream'], ['stream', 'app2'], ['app2', 'db']] },
+            { label: 'Checkouts whose card is declined', rps: 15, needs: ['db', 'worker', 'psp', 'db2', 'stream', 'app2'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'queue'], ['app', 'psp', { instead: 'queue' }], ['app', 'db2', { instead: 'queue' }],
+                ['queue', 'worker'], ['worker', 'psp'], ['worker', 'db2'], ['worker', 'stream'], ['stream', 'app2'], ['app2', 'db']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 2, serviceMs: 30, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the checkouts over the fleet, so they all land on one server however many you run.', fullWhy: 'A checkout holds its slot until everything it called has answered. Is it waiting for the card network?' },
+            db: { cfg: { capacity: 16, serviceMs: 2, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 10, capacity: 8, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 } },
+            psp: { cfg: { capacity: 2000, serviceMs: 300, serviceCv: 0.3, queueLimit: 2000 } },
+            db2: { cfg: { capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            stream: { cfg: { capacity: 256, serviceMs: 1, serviceCv: 0.2, queueLimit: 20000, partitions: 8 } },
+            app2: { cfg: { instances: 2, capacity: 8, serviceMs: 1, serviceCv: 0.5, queueLimit: 64 } }
+          },
+          needWhy: {
+            db: 'Each order is created as PENDING in the order service\'s own database before anything else happens.',
+            worker: 'Something has to take each order event and charge the card, as the payment service\'s own local transaction.',
+            psp: 'Only the card network can charge the card.',
+            db2: 'The payment service records each charge in its own database, committed together with the event it publishes.',
+            stream: 'The payment service has to announce the outcome, paid or declined, so that the order service can act on it.',
+            app2: 'The order stays PENDING until the order service hears the outcome. On a decline it has to run the compensation itself and mark the order REJECTED.'
+          },
+          bad: {
+            'app>db2': 'Each service owns its database. Writing the payments database from the order service makes one transaction across two services, which needs two-phase commit and holds locks in both while the card network answers.',
+            'app>psp': 'Charging the card inside the checkout request makes the customer wait for the card network. The charge belongs to the payment service, as its own local transaction.',
+            'worker>db': 'The payment service does not write the order service\'s database. It publishes the outcome, and the order service changes its own order.',
+            'client>queue': 'Clients start a checkout through the order service, which creates the order before any event is sent.',
+            'client>psp': 'Clients never charge the card themselves in this design.',
+            'psp>db2': 'The card network is outside your system. Its answer comes back to the payment service, which records it.',
+            'stream>db': 'A log does not write anything. The order service\'s handler reads it and updates the order.'
+          },
+          traps: [
+            { name: 'one transaction across both services: the order service charges the card and writes the payments database inside the request', drop: ['queue', 'worker', 'stream', 'app2'], wire: [['app', 'psp'], ['app', 'db2']] },
+            { name: 'no way back: nothing tells the order service how the payment went', drop: ['stream', 'app2'] },
+            { name: 'the payment service rejects the order by writing the orders database itself', drop: ['stream', 'app2'], wire: [['worker', 'db']] },
+            { name: 'order events that nothing reads', drop: ['worker'] },
+            { name: 'no load balancer in front of the order service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 

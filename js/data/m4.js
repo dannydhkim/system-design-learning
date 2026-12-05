@@ -40,12 +40,62 @@
     ],
     explain: ['Explain how you decide whether to scale a component up or out.', ['Scale up: no code change, but a largest machine and one failure domain', 'Scale out needs stateless instances, or state partitioned across them', 'Coordination limits scale-out: a serial fraction caps speed-up; coherency makes throughput fall (USL)', 'Many small instances make failures cheaper and N + 2 headroom easy', 'Databases usually scale up first; compare with a single-machine baseline (COST) before distributing']],
     duck: ['Why not just keep buying bigger servers?', 'If ten servers are good, why aren\'t a thousand servers a hundred times better?'],
-    lab: { type: 'estimate', brief: 'Size a tier and read a scalability curve. USL: C(N) = N ÷ (1 + α(N − 1) + βN(N − 1)); throughput peaks at N = √((1 − α) ÷ β).', fixed: [
-      { q: 'Stack Overflow reported 504,816,843 SQL queries from HTTP requests on 9 February 2016. Average queries per second that day?', a: 5843, unit: 'queries/s', tol: 0.05, how: '504,816,843 ÷ 86,400 s ≈ 5,843 queries/s on average, with each SQL Server cluster\'s single primary taking almost all of its load. Peaks are higher.' },
-      { q: 'α = 0.1, β = 0. Throughput of 10 nodes relative to one?', a: 5.3, unit: '×', tol: 0.05, how: '10 ÷ (1 + 0.1 × 9) = 10 ÷ 1.9 ≈ 5.3×. Half of the ten nodes\' capacity is lost to waiting on the serial part; the ceiling is 1/α = 10×.' },
-      { q: 'α = 0.03, β = 0.0003. At about how many nodes does throughput peak?', a: 57, unit: 'nodes', tol: 0.05, how: '√((1 − 0.03) ÷ 0.0003) = √3,233 ≈ 57. Past that, the coherency cost grows faster than the added capacity and throughput falls.' },
-      { q: 'Peak traffic needs 12 web instances. How many do you run to be N + 2?', a: 14, unit: 'instances', tol: 0, how: '12 + 2 = 14: peak is still served with one instance down for maintenance and another failed.' },
-      { q: 'Instead, you run 2 large machines, each able to serve 60% of peak. With one down, what percentage of peak can you serve?', a: 60, unit: '%', tol: 0, how: 'One machine left, at 60% of peak: 40% of peak traffic is refused or queued. Few large failure domains make each failure expensive.' }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'Size a tier and read a scalability curve. USL: C(N) = N ÷ (1 + α(N − 1) + βN(N − 1)); throughput peaks at N = √((1 − α) ÷ β).', fixed: [
+        { q: 'Stack Overflow reported 504,816,843 SQL queries from HTTP requests on 9 February 2016. Average queries per second that day?', a: 5843, unit: 'queries/s', tol: 0.05, how: '504,816,843 ÷ 86,400 s ≈ 5,843 queries/s on average, with each SQL Server cluster\'s single primary taking almost all of its load. Peaks are higher.' },
+        { q: 'α = 0.1, β = 0. Throughput of 10 nodes relative to one?', a: 5.3, unit: '×', tol: 0.05, how: '10 ÷ (1 + 0.1 × 9) = 10 ÷ 1.9 ≈ 5.3×. Half of the ten nodes\' capacity is lost to waiting on the serial part; the ceiling is 1/α = 10×.' },
+        { q: 'α = 0.03, β = 0.0003. At about how many nodes does throughput peak?', a: 57, unit: 'nodes', tol: 0.05, how: '√((1 − 0.03) ÷ 0.0003) = √3,233 ≈ 57. Past that, the coherency cost grows faster than the added capacity and throughput falls.' },
+        { q: 'Peak traffic needs 12 web instances. How many do you run to be N + 2?', a: 14, unit: 'instances', tol: 0, how: '12 + 2 = 14: peak is still served with one instance down for maintenance and another failed.' },
+        { q: 'Instead, you run 2 large machines, each able to serve 60% of peak. With one down, what percentage of peak can you serve?', a: 60, unit: '%', tol: 0, how: 'One machine left, at 60% of peak: 40% of peak traffic is refused or queued. Few large failure domains make each failure expensive.' }
+      ] },
+      { type: 'diagram', brief: 'Draw a web tier that scales out for a peak of 3,000 requests a second: many small, stateless servers behind a load balancer, each user\'s session in a shared store so any server can answer, and one large database. One server fails during the test.',
+        labels: { lb: 'Load balancer', app: 'Web servers (6 small, stateless)', cache: 'Session store (shared)', db: 'Database (one large primary)', app2: 'Two large web servers' },
+        required: ['client', 'lb', 'app', 'cache', 'db'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'cache'], ['app', 'db']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 190], cache: [480, 90], db: [480, 290] },
+        why: {
+          lb: 'Spreads requests over the fleet, so any server can take any request and losing one costs 1/N of capacity.',
+          app: 'Keeps nothing between requests, so any server can take any request and one can be added or replaced at will. Peak needs 4, so 6 run: N + 2.',
+          cache: 'Holds every user\'s session outside the servers. A request that lands on a different server, or follows a failed one, still finds the user\'s session.',
+          db: 'Shared state that is hard to split, so it is scaled up first rather than out: one large primary.'
+        },
+        decoys: {
+          app2: 'Two big machines are two failure domains. Each carries 60% of peak here, so when one fails, 40% of the traffic has nowhere to go.',
+          shards: 'Shard when writes or data outgrow the largest machine. One large primary carries this load, without the permanent complexity of sharding.'
+        },
+        sim: {
+          load: '3,000 requests a second at peak, each reading the user\'s session and the database. A small web server takes about 750 a second and a large one 1,800, 60% of peak (both assumptions). One web server crashes 3 seconds into the test.',
+          scale: 10,
+          goals: { errors: 1, p99: 300 },
+          faults: [{ atMs: 8000, action: 'inject', nodeId: 'app', kind: 'crash-instance' }, { atMs: 8000, action: 'inject', nodeId: 'app2', kind: 'crash-instance' }],
+          flows: [
+            { label: 'Signed-in requests', rps: 3000, needs: ['cache', 'db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['client', 'app2', { instead: ['lb', 'app'] }], ['lb', 'app'], ['lb', 'app2'], ['app', 'cache'], ['app', 'db'], ['app2', 'cache'], ['app2', 'db']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 6, capacity: 4, serviceMs: 45, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so clients can only reach one server, however many you run.', fullWhy: 'Each server takes about 750 requests a second.' },
+            app2: { cfg: { instances: 2, capacity: 10, serviceMs: 47, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so clients can only reach one of the two servers.', fullWhy: 'Each large server carries 60% of peak. With one down, the other is asked for all of it.' },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.4, hitRate: 1, queueLimit: 512 } },
+            db: { cfg: { capacity: 32, serviceMs: 8, serviceCv: 0.6, queueLimit: 256, lockMs: 0 } }
+          },
+          needWhy: {
+            cache: 'A session kept in one server\'s memory is lost when the next request lands on another server, or when that server fails. Keep it in a shared store so the servers stay stateless.',
+            db: 'The users\' data lives in the database.'
+          },
+          bad: {
+            'client>cache': 'Clients never read the session store directly: the web server looks up the session.',
+            'client>db': 'Clients never talk to the database directly.',
+            'lb>cache': 'A load balancer spreads requests. It does not read sessions.',
+            'lb>db': 'A load balancer spreads requests. It does not query the database.'
+          },
+          traps: [
+            { name: 'no load balancer: every request lands on one server', drop: ['lb'], wire: [['client', 'app']] },
+            { name: 'sessions kept in each server\'s memory', drop: ['cache'] },
+            { name: 'one server, sessions in its memory', drop: ['lb', 'cache'], wire: [['client', 'app']] },
+            { name: 'two large servers instead of six small ones', drop: ['app'], add: ['app2'], wire: [['lb', 'app2'], ['app2', 'cache'], ['app2', 'db']] }
+          ]
+        } }
     ] }
   });
 
@@ -88,11 +138,65 @@
     ],
     explain: ['Explain how you would configure autoscaling for a web service, and where autoscaling stops helping.', ['A metric that moves in proportion to capacity (CPU, requests per target, backlog per instance)', 'Reaction time = detection + launch + warm-up; shorter spikes need headroom', 'Scale out fast, scale in slowly: stabilisation and warm-up stop flapping', 'Scheduled or predictive scaling and warm pools for known or slow ramps', 'Bounds, static stability across zones, and the dependency that cannot scale']],
     duck: ['If the autoscaler adds servers whenever we are busy, why pay for spare ones?', 'Why not scale down as quickly as we scale up and save the money?'],
-    lab: { type: 'estimate', brief: 'Tune an autoscaler and the headroom around it.', fixed: [
-      { q: 'An HPA targets 50% CPU. Eight pods average 75%. Desired replicas?', a: 12, unit: 'pods', tol: 0, how: 'ceil(8 × 75 ÷ 50) = ceil(12) = 12.' },
-      { q: 'Detecting a spike takes 2 minutes, launching an instance 90 s, and booting and warming the application 120 s. Seconds from the spike until new capacity serves?', a: 330, unit: 'seconds', tol: 0.05, how: '120 + 90 + 120 = 330 s, five and a half minutes. Every spike shorter than this is carried by what is already running.' },
-      { q: 'Steady load is 600 req/s, each instance tops out at 100 req/s, and target tracking holds them at 60%. By what percentage can load jump before the running fleet is at 100%?', a: 67, unit: '%', tol: 0.05, how: '600 ÷ (100 × 0.6) = 10 instances = 1,000 req/s of capacity. (1,000 − 600) ÷ 600 ≈ 67%. The target value is your spike budget.' },
-      { q: 'Peak needs the capacity of 12 instances. They are spread evenly over 3 zones, and losing any one zone must need no new launches. How many instances do you run?', a: 18, unit: 'instances', tol: 0, how: 'The two surviving zones must hold 12, so 6 per zone × 3 zones = 18: 50% overprovisioning, the figure AWS gives for three zones.' }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'Tune an autoscaler and the headroom around it.', fixed: [
+        { q: 'An HPA targets 50% CPU. Eight pods average 75%. Desired replicas?', a: 12, unit: 'pods', tol: 0, how: 'ceil(8 × 75 ÷ 50) = ceil(12) = 12.' },
+        { q: 'Detecting a spike takes 2 minutes, launching an instance 90 s, and booting and warming the application 120 s. Seconds from the spike until new capacity serves?', a: 330, unit: 'seconds', tol: 0.05, how: '120 + 90 + 120 = 330 s, five and a half minutes. Every spike shorter than this is carried by what is already running.' },
+        { q: 'Steady load is 600 req/s, each instance tops out at 100 req/s, and target tracking holds them at 60%. By what percentage can load jump before the running fleet is at 100%?', a: 67, unit: '%', tol: 0.05, how: '600 ÷ (100 × 0.6) = 10 instances = 1,000 req/s of capacity. (1,000 − 600) ÷ 600 ≈ 67%. The target value is your spike budget.' },
+        { q: 'Peak needs the capacity of 12 instances. They are spread evenly over 3 zones, and losing any one zone must need no new launches. How many instances do you run?', a: 18, unit: 'instances', tol: 0, how: 'The two surviving zones must hold 12, so 6 per zone × 3 zones = 18: 50% overprovisioning, the figure AWS gives for three zones.' }
+      ] },
+      { type: 'diagram', brief: 'Draw a web tier that grows with the morning ramp: traffic climbs to 6,000 requests a second, more than the two servers running at the start can carry, so an autoscaler has to add servers as the load arrives.',
+        labels: { lb: 'Load balancer', app: 'Web servers', autoscaler: 'Autoscaler (target tracking)', db: 'Database' },
+        required: ['client', 'lb', 'app', 'autoscaler', 'db'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['autoscaler', 'app'], ['app', 'db']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 190], autoscaler: [320, 40], db: [480, 190] },
+        why: {
+          lb: 'Spreads requests over however many web servers are running, so a server the autoscaler adds starts taking traffic as soon as it is ready.',
+          app: 'Stateless, so the autoscaler can add and remove servers freely. It starts with 2, which carry about 4,000 requests a second.',
+          autoscaler: 'Tracks average utilisation against a 60% target and sizes the group to hold it, between a minimum of 2 and a maximum of 12 servers. A new server only counts once its warm-up ends, so capacity follows the load a little late.',
+          db: 'It cannot add servers the way the web tier can, so the autoscaler\'s maximum is set by what it can absorb.'
+        },
+        decoys: {
+          replica: 'The database is not the limit here; the web tier is, and it is the tier that can scale out.'
+        },
+        sim: {
+          load: 'Traffic climbs from nothing to 6,000 requests a second over the first 10 seconds and stays there: a morning ramp squeezed into a short test, so each second stands for minutes. Each web server takes about 2,000 requests a second at most, and a new one needs 1.5 seconds to warm up (both assumptions).',
+          scale: 10,
+          warmupS: 2,
+          windowS: 20,
+          traffic: { pattern: 'ramp', periodS: 10 },
+          goals: { errors: 1, p99: 300 },
+          controls: { autoscaler: 'app' },
+          needs: ['autoscaler'],
+          flows: [
+            { label: 'Page requests', rps: 6000, needs: ['lb', 'db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 2, capacity: 8, serviceMs: 40, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so clients can only reach one server, however many the autoscaler adds.', fullWhy: 'Two servers carry about 4,000 requests a second. The ramp goes past that, and only an autoscaler wired to this tier adds more.' },
+            autoscaler: { cfg: { targetUtil: 0.6, minCapacity: 2, maxCapacity: 12, cooldownMs: 1000, warmupMs: 1500 } },
+            db: { cfg: { capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 256, lockMs: 0 } }
+          },
+          needWhy: {
+            lb: 'The autoscaler adds servers, but clients only reach a new server through something that spreads requests over the group.',
+            db: 'Every page reads from the database.',
+            autoscaler: 'Two servers cannot carry 6,000 requests a second. Something has to watch the web tier\'s utilisation and add servers to it.'
+          },
+          bad: {
+            'autoscaler>db': 'The database is the part that cannot scale out. An autoscaler acts on the stateless web tier.',
+            'autoscaler>lb': 'The load balancer is not what runs out. The autoscaler adds web servers, and the load balancer spreads requests over them.',
+            'app>autoscaler': 'This arrow points the wrong way: the autoscaler acts on the web servers.',
+            'client>db': 'Clients never talk to the database directly.'
+          },
+          traps: [
+            { name: 'no autoscaler: two servers for the whole ramp', drop: ['autoscaler'] },
+            { name: 'autoscaler wired to the database', cut: [['autoscaler', 'app']], wire: [['autoscaler', 'db']] },
+            { name: 'autoscaler wired to the load balancer', cut: [['autoscaler', 'app']], wire: [['autoscaler', 'lb']] },
+            { name: 'no load balancer in front of the web servers', drop: ['lb'], wire: [['client', 'app']] },
+            { name: 'arrow drawn from the web servers to the autoscaler', cut: [['autoscaler', 'app']], wire: [['app', 'autoscaler']] }
+          ]
+        } }
     ] }
   });
 
@@ -137,10 +241,67 @@
     ],
     explain: ['Explain what you would cache at the CDN for a web application, and how you would keep it correct.', ['The cache key, and why each extra value lowers the hit ratio', 'Cache-Control: max-age, s-maxage, private, no-store, stale-while-revalidate', 'Versioned URLs for assets; TTL or purge for the rest', 'Never cache personalised or authorised responses in a shared cache', 'Origin load = requests × miss ratio; an origin shield or tiered cache']],
     duck: ['If caching makes pages fast, why not cache every page at the edge?', 'If the CDN keeps a file for a year, how does anyone get the new version?'],
-    lab: { type: 'sort', brief: 'How should each response be cached?', buckets: ['Edge, long TTL (immutable)', 'Edge, short TTL', 'Never in a shared cache'], items: [
-      ['app.3f9c2b.js, a bundle whose name contains its content hash', 0], ['A font file whose URL includes its version number', 0], ['Segment 000123.ts of a film that will never be re-encoded', 0], ['logo.9a1e.svg, referenced from every page', 0],
-      ['Home page HTML that is the same for every visitor', 1], ['Public list of top headlines, updated every minute', 1], ['A city\'s weather forecast, refreshed every 10 minutes', 1], ['Public price list for a sale, changed a few times an hour', 1],
-      ['A logged-in user\'s order history page', 2], ['Profile JSON returned for a request with a user\'s bearer token', 2], ['Cart page listing the items this user has added', 2], ['Response to the POST that places an order', 2]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'How should each response be cached?', buckets: ['Edge, long TTL (immutable)', 'Edge, short TTL', 'Never in a shared cache'], items: [
+        ['app.3f9c2b.js, a bundle whose name contains its content hash', 0], ['A font file whose URL includes its version number', 0], ['Segment 000123.ts of a film that will never be re-encoded', 0], ['logo.9a1e.svg, referenced from every page', 0],
+        ['Home page HTML that is the same for every visitor', 1], ['Public list of top headlines, updated every minute', 1], ['A city\'s weather forecast, refreshed every 10 minutes', 1], ['Public price list for a sale, changed a few times an hour', 1],
+        ['A logged-in user\'s order history page', 2], ['Profile JSON returned for a request with a user\'s bearer token', 2], ['Cart page listing the items this user has added', 2], ['Response to the POST that places an order', 2]
+      ] },
+      { type: 'diagram', brief: 'Draw the edge for 50,000 requests a second: content-hashed assets and public pages that are the same for every visitor, served from the CDN with an origin shield behind it, and personalised pages that must never sit in a shared cache.',
+        labels: { cdn: 'CDN edge locations', cache: 'Origin shield (tiered cache)', blob: 'Asset origin (object storage)', lb: 'Load balancer', app: 'App servers', db: 'Database (accounts, orders)' },
+        required: ['client', 'cdn', 'cache', 'blob', 'lb', 'app', 'db'],
+        edges: [['client', 'cdn'], ['cdn', 'cache'], ['cache', 'blob'], ['cache', 'lb'], ['client', 'lb'], ['lb', 'app'], ['app', 'db']],
+        layout: { client: [10, 190], cdn: [165, 60], cache: [320, 60], blob: [480, 10], lb: [320, 290], app: [480, 290], db: [630, 290] },
+        why: {
+          cdn: 'A shared HTTP cache in many locations. Assets with content-hashed names can be kept for a year; public pages get a short max-age. Most requests are answered here.',
+          cache: 'A layer between the edges and the origin. A miss at one of many edges is answered here, so only what misses both layers reaches the origin.',
+          blob: 'Holds the asset files. It is sized for the small share that misses both cache layers.',
+          lb: 'Spreads page requests over the app servers: misses for public pages from the shield, and every personalised page.',
+          app: 'Builds pages. Public pages leave it with a short max-age; anything behind login leaves it marked Cache-Control: private.',
+          db: 'Each user\'s account and orders, which personalised pages are built from.'
+        },
+        decoys: {
+          ws: 'Nothing here is pushed to the browser. Every request is an ordinary HTTP request.',
+          queue: 'Nothing in this brief is slow or asynchronous. Pages are built while the user waits.'
+        },
+        sim: {
+          load: '40,000 asset requests and 8,000 public page requests a second at the edge, and 2,000 personalised page requests a second (all assumptions). The edges answer 90% of what they are asked and the shield 80% of what the edges miss (assumptions), so 98% never reach the origin.',
+          scale: 100,
+          goals: { errors: 1, p99: 300 },
+          flows: [
+            { label: 'Assets (content-hashed)', rps: 40000, needs: ['blob'],
+              hops: [['client', 'cdn'], ['client', 'blob', { instead: 'cdn' }], ['cdn', 'cache'], ['cdn', 'blob', { instead: 'cache' }], ['cache', 'blob']] },
+            { label: 'Public pages', rps: 8000, needs: ['app'],
+              hops: [['client', 'cdn'], ['client', 'lb', { instead: 'cdn' }], ['client', 'app', { instead: ['cdn', 'lb'] }], ['cdn', 'cache'], ['cdn', 'lb', { instead: 'cache' }], ['cache', 'lb'], ['cache', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db']] },
+            { label: 'Personalised pages', rps: 2000, needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db']] }
+          ],
+          parts: {
+            cdn: { cfg: { capacity: 512, serviceMs: 2, serviceCv: 0.3, hitRate: 0.9, queueLimit: 2048 } },
+            cache: { cfg: { capacity: 64, serviceMs: 2, serviceCv: 0.3, hitRate: 0.8, queueLimit: 512 } },
+            blob: { cfg: { capacity: 2, serviceMs: 80, serviceCv: 0.5, queueLimit: 64, prefixRps: 0 }, fullWhy: 'It is sized for the 2% of asset requests that miss both cache layers, about 800 a second, with room to spare. The 10% that miss the edges alone is five times that.' },
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 1, serviceMs: 120, serviceCv: 0.5, queueLimit: 32 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so every page lands on one server, however many you run.', fullWhy: 'It is sized for personalised pages and the few public pages that miss both cache layers.' },
+            db: { cfg: { capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } }
+          },
+          needWhy: {
+            blob: 'The asset files live in object storage.',
+            app: 'A public page is built by the app servers when neither cache layer has a fresh copy.',
+            db: 'A personalised page is built from this user\'s own account and orders, on a path with no shared cache. Through the CDN, the first visitor\'s copy could be served to the people after them.'
+          },
+          bad: {
+            'client>db': 'Clients never talk to the database directly.',
+            'cdn>db': 'A CDN fetches responses from an origin over HTTP. It does not query a database.',
+            'cache>db': 'The shield fetches responses from an origin over HTTP. It does not query a database.',
+            'app>blob': 'Assets go from storage to the CDN without passing through the app servers.'
+          },
+          traps: [
+            { name: 'no CDN: assets from storage, pages from the app servers', drop: ['cdn', 'cache'], wire: [['client', 'blob']] },
+            { name: 'no origin shield: every edge miss goes to the origin', drop: ['cache'], wire: [['cdn', 'blob'], ['cdn', 'lb']] },
+            { name: 'personalised pages sent through the CDN', cut: [['client', 'lb']] },
+            { name: 'no load balancer in front of the app servers', drop: ['lb'], wire: [['client', 'app'], ['cache', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -188,11 +349,66 @@
     ],
     explain: ['Explain how you would make a service survive the loss of a whole region.', ['Choose a DR strategy (backup, pilot light, warm standby, active/active) from RTO and RPO', 'Asynchronous replication loses the lag; synchronous pays a cross-region round trip per write', 'Where writes go: global, local with conflict resolution, or partitioned by key', 'Traffic failover by DNS (detection + TTL) or anycast', 'Capacity in the survivors: each region below (N−1)/N; test the failover']],
     duck: ['Why not write to every region at once so nothing is ever lost?', 'If we already have a second region, why does failing over take minutes?'],
-    lab: { type: 'estimate', brief: 'Size a multi-region deployment and its failover.', fixed: [
-      { q: 'Traffic is spread evenly over 3 active regions. Highest normal utilisation per region so that losing one needs no new capacity?', a: 66.7, unit: '%', tol: 0.03, how: 'The two survivors carry all the load: (N−1)/N = 2/3 ≈ 66.7%.' },
-      { q: 'Peak is 30,000 req/s and one region can serve at most 12,000 req/s. How many active regions survive the loss of any one?', a: 4, unit: 'regions', tol: 0, how: 'Survivors must hold 30,000: 30,000 ÷ 12,000 = 2.5, so 3 survivors, plus the one that fails = 4.' },
-      { q: 'Asynchronous replication lags 800 ms behind and the region takes 5,000 writes/s. Roughly how many acknowledged writes are lost if the region vanishes?', a: 4000, unit: 'writes', tol: 0.05, how: '5,000 × 0.8 s = 4,000 writes that the primary acknowledged and no other region has.' },
-      { q: 'A write must be acknowledged by a replica in another region 70 ms away (round trip) and takes 3 ms locally. Minimum write latency?', a: 73, unit: 'ms', tol: 0.05, how: '3 + 70 = 73 ms, against about 3 ms for a write that only needs replicas in the same region.' }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'Size a multi-region deployment and its failover.', fixed: [
+        { q: 'Traffic is spread evenly over 3 active regions. Highest normal utilisation per region so that losing one needs no new capacity?', a: 66.7, unit: '%', tol: 0.03, how: 'The two survivors carry all the load: (N−1)/N = 2/3 ≈ 66.7%.' },
+        { q: 'Peak is 30,000 req/s and one region can serve at most 12,000 req/s. How many active regions survive the loss of any one?', a: 4, unit: 'regions', tol: 0, how: 'Survivors must hold 30,000: 30,000 ÷ 12,000 = 2.5, so 3 survivors, plus the one that fails = 4.' },
+        { q: 'Asynchronous replication lags 800 ms behind and the region takes 5,000 writes/s. Roughly how many acknowledged writes are lost if the region vanishes?', a: 4000, unit: 'writes', tol: 0.05, how: '5,000 × 0.8 s = 4,000 writes that the primary acknowledged and no other region has.' },
+        { q: 'A write must be acknowledged by a replica in another region 70 ms away (round trip) and takes 3 ms locally. Minimum write latency?', a: 73, unit: 'ms', tol: 0.05, how: '3 + 70 = 73 ms, against about 3 ms for a write that only needs replicas in the same region.' }
+      ] },
+      { type: 'diagram', brief: 'Draw a service that survives losing a whole region: 10,000 requests a second served from region 1, its writes replicated asynchronously to region 2, and a global traffic router that moves everyone to region 2 when region 1 goes dark during the test.',
+        labels: { router: 'Global traffic router (anycast)', app: 'Region 1 app servers', db: 'Region 1 database (primary)', app2: 'Region 2 app servers', db2: 'Region 2 database (replica)' },
+        required: ['client', 'router', 'app', 'db', 'app2', 'db2'],
+        edges: [['client', 'router'], ['router', 'app'], ['router', 'app2'], ['app', 'db'], ['app2', 'db2'], ['db', 'db2']],
+        layout: { client: [10, 190], router: [165, 190], app: [320, 70], db: [480, 70], app2: [320, 310], db2: [480, 310] },
+        why: {
+          router: 'Sends every request to one healthy region and stops sending to a region that is down. Anycast addresses stay the same, so clients are not stuck behind a cached DNS answer.',
+          app: 'Serves all traffic while region 1 is healthy.',
+          db: 'Takes every write while region 1 is healthy, and replicates each one to region 2 asynchronously, so writes stay fast.',
+          app2: 'Running, and sized to carry all the traffic at once. A standby that is too small, or never exercised, fails on the day it is needed.',
+          db2: 'Kept in step by replication, usually within about a second. When region 1 is lost, the writes still in flight are lost with it.'
+        },
+        decoys: {
+          cdn: 'Nothing here is static or shared between users, so there is nothing to serve from the edge.',
+          cache: 'A cache in region 1 dies with region 1. It does not help anyone fail over.'
+        },
+        sim: {
+          load: '10,000 requests a second, 2,000 of them writes (an assumption). Each region can carry the full load. Region 1\'s app servers and database crash 3 seconds into the test, and the router takes half a second to move traffic to region 2 (an assumption).',
+          scale: 20,
+          windowS: 20,
+          goals: { errors: 5, p99: 300 },
+          faults: [{ atMs: 8000, action: 'inject', nodeId: 'app', kind: 'crash' }, { atMs: 8000, action: 'inject', nodeId: 'db', kind: 'crash' }],
+          flows: [
+            { label: 'Reads and writes', rps: 8000, needs: ['app2'],
+              hops: [['client', 'router'], ['client', 'app', { instead: 'router' }], ['router', 'app'], ['router', 'app2'], ['app', 'db'], ['app2', 'db2'], ['app2', 'db', { instead: 'db2' }]] },
+            { label: 'Writes replicated to region 2', rps: 2000, needs: ['db2'],
+              hops: [['client', 'router'], ['client', 'app', { instead: 'router' }], ['router', 'app'], ['router', 'app2'], ['app', 'db'], ['db', 'db2']] }
+          ],
+          parts: {
+            router: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024, failoverMs: 500 } },
+            app: { cfg: { instances: 8, capacity: 8, serviceMs: 20, serviceCv: 0.5, queueLimit: 128 } },
+            db: { cfg: { capacity: 32, serviceMs: 5, serviceCv: 0.5, queueLimit: 256, lockMs: 0 } },
+            app2: { cfg: { instances: 8, capacity: 8, serviceMs: 20, serviceCv: 0.5, queueLimit: 128 } },
+            db2: { cfg: { capacity: 32, serviceMs: 5, serviceCv: 0.5, queueLimit: 256, lockMs: 0 } }
+          },
+          needWhy: {
+            app2: 'With one region, losing it loses everything. A second region has to be running and ready to take the traffic.',
+            db2: 'Region 2 can only take over with the data. Without replication its database is empty or out of date.'
+          },
+          bad: {
+            'app2>db': 'Region 2 must not depend on region 1\'s database: it dies with region 1.',
+            'app>db2': 'Writing to the other region inside each request makes every write wait a cross-region round trip. Replicate asynchronously from the database instead.',
+            'db2>db': 'This arrow points the wrong way: region 1 takes the writes and copies them to region 2.',
+            'client>db': 'Clients never talk to a database directly.'
+          },
+          traps: [
+            { name: 'one region only', drop: ['router', 'app2', 'db2'], wire: [['client', 'app']] },
+            { name: 'second region, but nothing routes traffic to it', drop: ['router'], wire: [['client', 'app']] },
+            { name: 'router that knows only region 1', cut: [['router', 'app2']] },
+            { name: 'no replication: region 2 has no copy of the data', cut: [['db', 'db2']] },
+            { name: 'region 2 servers reading region 1\'s database', drop: ['db2'], wire: [['app2', 'db']] }
+          ]
+        } }
     ] }
   });
 
@@ -237,15 +453,72 @@
     ],
     explain: ['Explain how you would decide whether, and where, to split a system into microservices.', ['What a split buys: independent deployment, team ownership, separate scaling', 'What it costs: remote calls, partial failure, eventual consistency, operations', 'Boundaries around data ownership; avoid the distributed monolith', 'Service mesh and sidecar: what they take out of the code and what they add', 'Monolith first; split when a real team or scaling need appears']],
     duck: ['Why not make every class its own service, so teams never get in each other\'s way?', 'If a service mesh handles retries and security, why would anyone not use one?'],
-    lab: { type: 'pick', brief: 'Pick the four reasons that justify moving a module into its own service.', want: 4, options: [
-      ['Its team must release several times a day without waiting for others', true, 'Independent deployment is the main thing a split buys.'],
-      ['It needs GPUs while the rest of the system runs on small CPU hosts', true, 'Different hardware for one module is something a monolith cannot give.'],
-      ['It must run on 50 instances at peak while the rest needs only 3', true, 'A monolith scales only as a whole, so it would run 50 copies of everything.'],
-      ['A crash in it must never take down checkout with it', true, 'A separate process isolates its failures; in one process a crash takes everything down.'],
-      ['Its code would be easier to read if it lived in its own repository', false, 'Readable modules are possible inside a monolith; a repository is not a service boundary.'],
-      ['It shares five tables with orders and changes in the same releases', false, 'That makes a distributed monolith: coordinated releases with network calls added.'],
-      ['The platform team would like a first service to try the mesh on', false, 'Tooling curiosity is not a reason to take on the costs of distribution.'],
-      ['Orders calls it in a loop, several hundred times per request', false, 'A chatty boundary turns in-process calls into hundreds of slow, fallible remote calls.']
+    lab: { type: 'seq', parts: [
+      { type: 'pick', brief: 'Pick the four reasons that justify moving a module into its own service.', want: 4, options: [
+        ['Its team must release several times a day without waiting for others', true, 'Independent deployment is the main thing a split buys.'],
+        ['It needs GPUs while the rest of the system runs on small CPU hosts', true, 'Different hardware for one module is something a monolith cannot give.'],
+        ['It must run on 50 instances at peak while the rest needs only 3', true, 'A monolith scales only as a whole, so it would run 50 copies of everything.'],
+        ['A crash in it must never take down checkout with it', true, 'A separate process isolates its failures; in one process a crash takes everything down.'],
+        ['Its code would be easier to read if it lived in its own repository', false, 'Readable modules are possible inside a monolith; a repository is not a service boundary.'],
+        ['It shares five tables with orders and changes in the same releases', false, 'That makes a distributed monolith: coordinated releases with network calls added.'],
+        ['The platform team would like a first service to try the mesh on', false, 'Tooling curiosity is not a reason to take on the costs of distribution.'],
+        ['Orders calls it in a loop, several hundred times per request', false, 'A chatty boundary turns in-process calls into hundreds of slow, fallible remote calls.']
+      ] },
+      { type: 'diagram', brief: 'Draw two services split by team and data ownership at 5,000 requests a second: Orders and Payments, each deployed on its own and each the only owner of its database. A checkout is an order that asks Payments, through its API, to take the payment.',
+        labels: { gateway: 'API gateway', app: 'Orders service', db: 'Orders database', app2: 'Payments service', db2: 'Payments database' },
+        required: ['client', 'gateway', 'app', 'db', 'app2', 'db2'],
+        edges: [['client', 'gateway'], ['gateway', 'app'], ['gateway', 'app2'], ['app', 'db'], ['app', 'app2'], ['app2', 'db2']],
+        layout: { client: [10, 190], gateway: [165, 190], app: [320, 90], db: [480, 30], app2: [320, 300], db2: [480, 300] },
+        why: {
+          gateway: 'Sends each request to the service that owns it and spreads it over that service\'s instances, so each service can be released and scaled on its own.',
+          app: 'Owned by the Orders team. It keeps its data private and asks other services through their APIs.',
+          db: 'Orders\' own data. Only the Orders service reads or writes it.',
+          app2: 'Owned by the Payments team, with its own release schedule. Other services reach payment data only through its API.',
+          db2: 'Payments\' own data. Only the Payments service reads or writes it, so its schema can change without releasing Orders.'
+        },
+        decoys: {
+          queue: 'This lab is about where the boundaries go. Nothing in the brief has to wait for later.',
+          cache: 'Nothing here is read often enough to need one. The question is who owns which data.'
+        },
+        sim: {
+          load: '3,000 order page requests, 1,000 checkouts that call Payments, and 1,000 payment history requests a second (all assumptions).',
+          scale: 10,
+          goals: { errors: 1, p99: 300 },
+          flows: [
+            { label: 'Order pages', rps: 3000, needs: ['db'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'db']] },
+            { label: 'Checkouts', rps: 1000, needs: ['db', 'app2', 'db2'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'db'], ['app', 'app2'], ['app', 'db2', { instead: 'app2' }], ['app2', 'db2'], ['app2', 'db', { instead: 'db2' }]] },
+            { label: 'Payment history requests', rps: 1000, needs: ['db2'],
+              hops: [['client', 'gateway'], ['client', 'app2', { instead: 'gateway' }], ['gateway', 'app2'], ['app2', 'db2'], ['app2', 'db', { instead: 'db2' }]] }
+          ],
+          parts: {
+            gateway: { cfg: { capacity: 512, serviceMs: 1, queueLimit: 1024, rateLimitRps: 2000, burst: 2000, authFailRate: 0 } },
+            app: { cfg: { instances: 6, capacity: 4, serviceMs: 20, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of it spreads requests over its instances, so clients can only reach one.' },
+            app2: { cfg: { instances: 4, capacity: 4, serviceMs: 20, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of it spreads requests over its instances, so clients can only reach one.' },
+            db: { cfg: { capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            db2: { cfg: { capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } }
+          },
+          needWhy: {
+            db: 'Orders keeps its orders in its own database.',
+            app2: 'Payment data belongs to Payments and is reachable only through its API. Reading its tables directly ties Orders\' releases to Payments\' schema: a distributed monolith.',
+            db2: 'Payments keeps its data private, in a database that only it uses.'
+          },
+          bad: {
+            'app>db2': 'Orders reading Payments\' tables directly ties the two teams\' releases together. Ask the Payments API instead.',
+            'app2>db': 'Payments reading Orders\' tables directly ties the two teams\' releases together.',
+            'client>db': 'Clients never talk to a database directly.',
+            'client>db2': 'Clients never talk to a database directly.',
+            'gateway>db': 'A gateway routes requests to services. It does not query their databases.',
+            'gateway>db2': 'A gateway routes requests to services. It does not query their databases.'
+          },
+          traps: [
+            { name: 'Orders reads the Payments database directly', cut: [['app', 'app2']], wire: [['app', 'db2']] },
+            { name: 'one shared database for both services', drop: ['db2'], wire: [['app2', 'db']] },
+            { name: 'no gateway: clients call the services directly', drop: ['gateway'], wire: [['client', 'app'], ['client', 'app2']] },
+            { name: 'Orders takes payments itself instead of asking Payments', cut: [['app', 'app2']] }
+          ]
+        } }
     ] }
   });
 })(SD.T);
