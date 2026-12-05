@@ -36,11 +36,62 @@
     ],
     explain: ['Explain how you would size and configure a GPU model-serving fleet for a latency SLO.', ['Throughput = replicas × batch size ÷ time per batch', 'Dynamic batching: a maximum batch size and a bounded wait', 'Batch gains flatten while latency keeps growing', 'Headroom, plus a warm minimum because cold start is slow', 'Scale on in-flight requests or queue depth']],
     duck: ['If batching makes every request wait for the whole batch, how can it be faster?', 'Why not switch the GPUs off at night to save money?'],
-    lab: { type: 'estimate', brief: 'Size a GPU serving fleet.', fixed: [
-      { q: 'A replica runs a batch of 8 in 40 ms. Maximum throughput of one replica?', a: 200, unit: 'req/s', tol: 0.05, how: '8 requests every 0.04 s = 200 req/s. Same formula as any server: slots ÷ service time.' },
-      { q: 'Alone, a request takes 12 ms. In a batch of 8 the batch takes 40 ms. How many times more throughput does batching give?', a: 2.4, unit: '×', tol: 0.1, how: 'Unbatched: 1 ÷ 0.012 s ≈ 83 req/s. Batched: 200 req/s. 200 ÷ 83 ≈ 2.4×, and each request now takes 40 ms instead of 12.' },
-      { q: 'Peak traffic is 1,400 req/s. At 200 req/s per replica, how many replicas keep them at or below 70% busy?', a: 10, unit: 'replicas', tol: 0, how: '1,400 ÷ (200 × 0.7) = 10.' },
-      { q: 'A new replica needs 60 s to pull its image, downloads 20 GB of weights at 200 MB/s, then takes 30 s to load and warm up. Seconds before it serves?', a: 190, unit: 'seconds', tol: 0.1, how: '60 + (20,000 MB ÷ 200 MB/s = 100) + 30 = 190 s. Over three minutes: autoscaling cannot rescue a spike that lasts one.' }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'Size a GPU serving fleet.', fixed: [
+        { q: 'A replica runs a batch of 8 in 40 ms. Maximum throughput of one replica?', a: 200, unit: 'req/s', tol: 0.05, how: '8 requests every 0.04 s = 200 req/s. Same formula as any server: slots ÷ service time.' },
+        { q: 'Alone, a request takes 12 ms. In a batch of 8 the batch takes 40 ms. How many times more throughput does batching give?', a: 2.4, unit: '×', tol: 0.1, how: 'Unbatched: 1 ÷ 0.012 s ≈ 83 req/s. Batched: 200 req/s. 200 ÷ 83 ≈ 2.4×, and each request now takes 40 ms instead of 12.' },
+        { q: 'Peak traffic is 1,400 req/s. At 200 req/s per replica, how many replicas keep them at or below 70% busy?', a: 10, unit: 'replicas', tol: 0, how: '1,400 ÷ (200 × 0.7) = 10.' },
+        { q: 'A new replica needs 60 s to pull its image, downloads 20 GB of weights at 200 MB/s, then takes 30 s to load and warm up. Seconds before it serves?', a: 190, unit: 'seconds', tol: 0.1, how: '60 + (20,000 MB ÷ 200 MB/s = 100) + 30 = 190 s. Over three minutes: autoscaling cannot rescue a spike that lasts one.' }
+      ] },
+      { type: 'diagram', brief: 'Draw the serving path for the fleet you just sized: 1,400 predictions a second at peak, run on GPU model servers that each take a batch of 8 in about 40 ms, so one replica carries about 200 a second.',
+        labels: { gateway: 'API gateway (keys, limits)', app: 'Prediction service (CPU)', lb: 'Load balancer (model replicas)', ranker: 'GPU model servers (10 replicas)', blob: 'Model artefact store (weights)', queue: 'Request queue' },
+        required: ['client', 'gateway', 'app', 'lb', 'ranker'],
+        edges: [['client', 'gateway'], ['gateway', 'app'], ['app', 'lb'], ['lb', 'ranker']],
+        layout: { client: [10, 190], gateway: [165, 190], app: [320, 190], lb: [480, 190], ranker: [630, 190] },
+        why: {
+          gateway: 'Checks the caller\'s key and spreads predictions over the prediction service fleet.',
+          app: 'Validates the input and turns it into what the model expects, then formats the answer. This is cheap CPU work, so it runs on its own fleet and never holds a GPU slot.',
+          lb: 'Spreads predictions over all ten model replicas, sending each one to a replica with a free slot. Without it the prediction service can only reach one replica.',
+          ranker: 'A replica runs a batch of 8 in about 40 ms, so it carries about 200 predictions a second. Ten replicas carry 2,000, which keeps them about 70% busy at the 1,400 peak. Each replica loaded its weights once, when it started.'
+        },
+        decoys: {
+          blob: 'A replica loads its weights once, when it starts. That is why a cold start takes minutes, and why nothing on the request path reads the artefact store.',
+          queue: 'An online caller waits for its answer, so a queue in front of the model only adds waiting. The wait for a batch to fill lives inside the model server and is a few milliseconds.'
+        },
+        sim: {
+          load: '1,400 predictions a second at peak. A model replica runs a batch of 8 in about 40 ms, about 200 predictions a second (from the estimate above). The prediction service spends a few milliseconds of CPU on each request (an assumption).',
+          scale: 2,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Predictions', rps: 1400, needs: ['app', 'ranker'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['gateway', 'lb', { instead: 'app' }], ['app', 'lb'], ['app', 'ranker', { instead: 'lb' }], ['lb', 'ranker'], ['ranker', 'blob']] }
+          ],
+          parts: {
+            gateway: { cfg: { capacity: 512, serviceMs: 1, queueLimit: 1024, rateLimitRps: 100000, burst: 100000, authFailRate: 0 } },
+            app: { cfg: { instances: 6, capacity: 16, serviceMs: 4, serviceCv: 0.5, queueLimit: 128 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of the prediction service spreads callers over its fleet, so every request lands on one server.', fullWhy: 'A request holds its slot here until the model answers, so a slow or overloaded model fills this fleet too.' },
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            ranker: { cfg: { instances: 10, capacity: 4, serviceMs: 40, serviceCv: 0.2, queueLimit: 32 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads predictions over the replicas, so every one of them lands on a single replica, which carries about 200 a second.', fullWhy: 'Each prediction holds one of a few GPU slots for about 40 ms. Anything that holds a slot longer, or fewer replicas, and requests start to queue.' },
+            blob: { cfg: { capacity: 64, serviceMs: 200, serviceCv: 0.4, queueLimit: 256, prefixRps: 100000 }, fullWhy: 'Reading weights takes far longer than running the model. A replica reads them once, at start-up, and keeps them in GPU memory.' }
+          },
+          needWhy: {
+            app: 'Something has to validate the input and turn it into what the model expects. Done on the GPU servers, that CPU work would hold slots the model needs.',
+            ranker: 'Nothing runs the model on a GPU. Loaded inside the CPU prediction service, it has no fleet of its own to size: throughput is replicas × batch size ÷ time per batch.'
+          },
+          bad: {
+            'client>ranker': 'Callers go through the gateway and the prediction service, which prepares the input for the model.',
+            'client>lb': 'The load balancer is internal: it spreads the prediction service\'s calls over the model replicas.',
+            'gateway>ranker': 'The gateway checks keys and limits. The prediction service prepares the input, and the load balancer picks a replica.',
+            'ranker>blob': 'A replica reads its weights once, when it starts, not on every prediction.',
+            'app>blob': 'The prediction service never reads model files. The model servers load the weights at start-up.'
+          },
+          traps: [
+            { name: 'one model replica: no load balancer in front of the GPU servers', drop: ['lb'], wire: [['app', 'ranker']] },
+            { name: 'model loaded inside the prediction service', drop: ['lb', 'ranker'] },
+            { name: 'weights read from the artefact store on every prediction', add: ['blob'], wire: [['ranker', 'blob']] },
+            { name: 'no gateway in front of the prediction service', drop: ['gateway'], wire: [['client', 'app']] },
+            { name: 'the gateway sends raw input straight to the model servers', drop: ['app'], wire: [['gateway', 'lb']] }
+          ]
+        } }
     ] }
   });
 
@@ -82,9 +133,74 @@
     ],
     explain: ['Explain what a feature store is for and how it keeps training and serving consistent.', ['Offline store: history for training; online store: latest values for fast serving', 'One feature definition feeds both (materialisation or a shared pipeline)', 'Point-in-time joins stop the future leaking into training', 'Training-serving skew, and how shared definitions or logged features avoid it', 'Freshness differs per feature: batch for slow ones, streaming for fast ones']],
     duck: ['Why can\'t the model server just query the data warehouse when a request comes in?', 'My offline accuracy is amazing and production is terrible. What should I check first?'],
-    lab: { type: 'sort', brief: 'Where does this come from?', buckets: ['Offline store', 'Online store', 'The request itself'], items: [
-      ['Three years of click history, to build a training set', 0], ['A user\'s 30-day purchase count, read in 5 ms while ranking', 1], ['Feature values as they stood on 14 March last year', 0],
-      ['The text of the query the user has just typed', 2], ['Only the latest value for each user', 1], ['Backfilling a new feature over last year\'s events', 0], ['The rider\'s current GPS position in a ride request', 2]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Where does this come from?', buckets: ['Offline store', 'Online store', 'The request itself'], items: [
+        ['Three years of click history, to build a training set', 0], ['A user\'s 30-day purchase count, read in 5 ms while ranking', 1], ['Feature values as they stood on 14 March last year', 0],
+        ['The text of the query the user has just typed', 2], ['Only the latest value for each user', 1], ['Backfilling a new feature over last year\'s events', 0], ['The rider\'s current GPS position in a ride request', 2]
+      ] },
+      { type: 'diagram', brief: 'Draw both halves of a feature store: 3,000 predictions a second that read the latest feature values at request time, a scheduled job that materialises those values from the offline store into the online store, and a training job that reads history point in time.',
+        labels: { client: 'Apps and the job scheduler', lb: 'Load balancer', app: 'Prediction service', features: 'Online store (latest value per key)', warehouse: 'Offline store (full history)', queue: 'Materialisation jobs', worker: 'Materialisation workers', app2: 'Training pipeline', cache: 'Cache' },
+        required: ['client', 'lb', 'app', 'features', 'queue', 'worker', 'warehouse', 'app2'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'features'], ['client', 'queue'], ['queue', 'worker'], ['worker', 'warehouse'], ['worker', 'features'], ['client', 'app2'], ['app2', 'warehouse']],
+        layout: { client: [10, 190], lb: [165, 60], app: [320, 60], features: [630, 60], queue: [165, 210], worker: [320, 210], warehouse: [630, 300], app2: [320, 340] },
+        why: {
+          lb: 'Spreads predictions over the prediction service fleet.',
+          app: 'Takes the request, reads the entity\'s latest features from the online store in a few milliseconds, and runs the model.',
+          features: 'Holds only the latest value for each entity, so a lookup at request time takes a few milliseconds. It is loaded ahead of time; nothing is computed while the user waits.',
+          queue: 'The scheduler drops a materialisation job here on a schedule, and the job is worked through in batches of keys.',
+          worker: 'Reads the latest values from the offline store, using the same feature definitions training uses, and writes them to the online store.',
+          warehouse: 'The full, timestamped history of every feature. Built for large scans by training and materialisation, not for small reads at request time.',
+          app2: 'Builds training sets with point-in-time joins: each row gets the feature values as they were at its own event time, so nothing from the future leaks in.'
+        },
+        decoys: {
+          cache: 'The online store already holds exactly the latest value per entity, loaded ahead of time. A cache in front of the warehouse would still send every miss to a store built for scans.'
+        },
+        sim: {
+          load: '3,000 predictions a second, each reading one entity\'s features. While a materialisation job runs it loads 200 batches of keys a second, and a training job reads 10 chunks of history a second (both assumptions). A read from the online store takes a few milliseconds; a query on the warehouse takes about 150 ms, and far longer under load.',
+          scale: 10,
+          goals: { errors: 1, p99: 100 },
+          flows: [
+            { label: 'Predictions', rps: 3000, needs: ['features'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'features'], ['app', 'warehouse', { instead: 'features' }], ['app', 'cache'], ['cache', 'warehouse']] },
+            { label: 'Materialisation batches', rps: 200, needs: ['worker', 'warehouse', 'features'],
+              hops: [['client', 'queue'], ['queue', 'worker'], ['worker', 'warehouse'], ['worker', 'features']] },
+            { label: 'Training set reads', rps: 10, needs: ['app2', 'warehouse'],
+              hops: [['client', 'app2'], ['app2', 'warehouse'], ['app2', 'features', { instead: 'warehouse' }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 6, capacity: 8, serviceMs: 30, serviceCv: 0.4, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of the prediction service spreads requests over its fleet, so every request lands on one server.', fullWhy: 'A prediction holds its slot until its features arrive, so a slow feature read makes every prediction slow.' },
+            features: { cfg: { capacity: 64, serviceMs: 3, serviceCv: 0.4, queueLimit: 256 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 4, capacity: 8, serviceMs: 20, serviceCv: 0.5 } },
+            warehouse: { cfg: { capacity: 24, serviceMs: 150, serviceCv: 0.6, queueLimit: 256, lockMs: 0 }, fullWhy: 'A warehouse is built for large scans, not for thousands of small lookups a second inside a 100 ms budget. Request-time reads belong in the online store.' },
+            app2: { cfg: { instances: 2, capacity: 8, serviceMs: 50, serviceCv: 0.5, queueLimit: 64 } },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 0.8, queueLimit: 256 } }
+          },
+          needWhy: {
+            features: 'A prediction needs the entity\'s latest features in a few milliseconds, and something has to load them into the online store.',
+            worker: 'Something has to run the materialisation jobs, or the online store never changes.',
+            warehouse: 'Materialisation and training both read the offline store. Only it holds the history a point-in-time join needs; the online store keeps the latest value alone.',
+            app2: 'Nothing builds the training sets.'
+          },
+          bad: {
+            'client>features': 'Apps never read the online store directly. The prediction service does, inside the request.',
+            'client>warehouse': 'Nothing outside the platform queries the offline store directly.',
+            'lb>features': 'A load balancer forwards requests to servers. It does not read features.',
+            'queue>features': 'A queue holds jobs. Something has to read the offline store and write the values: draw the workers between the two.',
+            'app>queue': 'Materialisation runs on a schedule, not inside a prediction.',
+            'features>warehouse': 'Values flow from the offline store into the online store, by the materialisation workers.',
+            'warehouse>features': 'A warehouse does not push. The materialisation workers read it and write the online store.'
+          },
+          traps: [
+            { name: 'online features read from the warehouse at request time', cut: [['app', 'features']], wire: [['app', 'warehouse']] },
+            { name: 'training set built from the online store', cut: [['app2', 'warehouse']], wire: [['app2', 'features']] },
+            { name: 'nothing loads the online store', drop: ['queue', 'worker'] },
+            { name: 'materialisation jobs queued but nothing runs them', drop: ['worker'] },
+            { name: 'a cache in front of the warehouse instead of an online store', drop: ['features'], add: ['cache'], wire: [['app', 'cache'], ['cache', 'warehouse']] },
+            { name: 'no load balancer in front of the prediction service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -126,9 +242,76 @@
     ],
     explain: ['Explain how you decide between batch, asynchronous and online inference for a prediction.', ['Batch: precompute for known inputs and serve by lookup', 'Limits of batch: staleness and unseen inputs', 'Online: any input and fresh signals, inside a latency budget', 'Asynchronous and batch APIs trade latency for cost', 'Hybrid: precompute the stable parts, do the last step online']],
     duck: ['If you can work out every answer ahead of time, why would anyone compute it live?', 'What happens when someone turns up that the nightly job has never heard of?'],
-    lab: { type: 'sort', brief: 'How should this prediction be served?', buckets: ['Batch (precompute)', 'Online (per request)', 'Asynchronous (queue, collect later)'], items: [
-      ['Weekly propensity scores for every customer, read by analysts', 0], ['Approve or decline a card payment for fraud', 1], ['Transcribe an uploaded one-hour recording', 2], ['Autocomplete while the user types a query', 1],
-      ['Embeddings for a catalogue of 5M products, refreshed nightly', 0], ['Summarise 200,000 archived documents by tomorrow, at half price', 2], ['Rank a feed using what the user tapped ten seconds ago', 1]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'How should this prediction be served?', buckets: ['Batch (precompute)', 'Online (per request)', 'Asynchronous (queue, collect later)'], items: [
+        ['Weekly propensity scores for every customer, read by analysts', 0], ['Approve or decline a card payment for fraud', 1], ['Transcribe an uploaded one-hour recording', 2], ['Autocomplete while the user types a query', 1],
+        ['Embeddings for a catalogue of 5M products, refreshed nightly', 0], ['Summarise 200,000 archived documents by tomorrow, at half price', 2], ['Rank a feed using what the user tapped ten seconds ago', 1]
+      ] },
+      { type: 'diagram', brief: 'Draw one prediction API that serves all three ways at peak: 4,000 lookups a second of scores precomputed overnight, 1,000 online predictions a second for visitors the nightly job has never seen, and 100 long jobs a second (transcribing uploads) that are queued and collected later.',
+        labels: { lb: 'Load balancer', app: 'Prediction API', db: 'Precomputed scores (key-value table)', ranker: 'Online model servers (GPU)', queue: 'Job queue', worker: 'Async inference workers', blob: 'Results store', cache: 'Cache (one-minute expiry)', stream: 'Event stream' },
+        required: ['client', 'lb', 'app', 'db', 'ranker', 'queue', 'worker', 'blob'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'db'], ['app', 'ranker'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'blob'], ['app', 'blob']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 190], db: [480, 30], ranker: [630, 120], queue: [480, 300], worker: [630, 300], blob: [480, 190] },
+        why: {
+          lb: 'Spreads all three kinds of request over the prediction API fleet.',
+          app: 'Decides how each request is served: a key lookup when the answer was precomputed, a model call when it needs something only the request has, and a queued job when the work is long.',
+          db: 'Filled by the nightly batch job, off-peak (not drawn). Serving is a key lookup: cheap, fast, and no model in the request path.',
+          ranker: 'Runs the model per request for inputs the nightly job could not list in advance, such as a new visitor. Sized for those 1,000 a second, not for everything.',
+          queue: 'Accepts a long job at once with a job ID, so the caller never waits on a GPU and a burst of uploads waits here instead of failing.',
+          worker: 'Work through the queue at their own pace on their own GPUs, about 2 seconds a job, and store each result.',
+          blob: 'Holds each finished result under its job ID until the caller comes back for it.'
+        },
+        decoys: {
+          cache: 'The online predictions are for visitors and inputs nobody has seen before, so a cache would rarely hit. The answers that can be reused are already precomputed in the table.',
+          stream: 'Nothing here is an event that several consumers need. A long job needs a queue that hands each job to one worker.'
+        },
+        sim: {
+          load: '4,000 lookups of precomputed scores, 1,000 online predictions and 100 long-job submissions a second, plus 300 checks a second for finished results (an assumption). An online prediction takes about 40 ms on a GPU, and a long job takes about 2 seconds of GPU time (an assumption; transcribing a long recording can take minutes).',
+          scale: 10,
+          goals: { errors: 1, p99: 200 },
+          flows: [
+            { label: 'Precomputed lookups', rps: 4000, needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'ranker', { instead: 'db' }]] },
+            { label: 'Online predictions', rps: 1000, needs: ['ranker'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'ranker'], ['app', 'cache'], ['cache', 'ranker']] },
+            { label: 'Long jobs', rps: 100, needs: ['worker', 'blob'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'queue'], ['app', 'worker', { instead: 'queue' }], ['app', 'ranker', { instead: ['queue', 'worker'] }], ['queue', 'worker'], ['worker', 'blob']] },
+            { label: 'Result checks', rps: 300, needs: ['blob'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'blob']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 6, capacity: 6, serviceMs: 5, serviceCv: 0.5, queueLimit: 128 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of the prediction API spreads requests over its fleet, so every request lands on one server.', fullWhy: 'A request holds its slot until whatever it called answers. Is anything long being done while the caller waits?' },
+            db: { cfg: { capacity: 64, serviceMs: 3, serviceCv: 0.4, queueLimit: 256, lockMs: 0 } },
+            ranker: { cfg: { instances: 3, capacity: 4, serviceMs: 40, serviceCv: 0.3, queueLimit: 32 }, fullWhy: 'The GPU fleet is sized for the 1,000 predictions a second that need the model. Sending it lookups that could have been precomputed overloads it.' },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 8, capacity: 6, serviceMs: 2000, serviceCv: 0.3 }, fullWhy: 'A job holds a worker for about 2 seconds.' },
+            blob: { cfg: { capacity: 256, serviceMs: 10, serviceCv: 0.4, queueLimit: 1024, prefixRps: 100000 } },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 0.3, queueLimit: 256 } }
+          },
+          needWhy: {
+            db: 'Scores that can be listed in advance and are fine a day old should be read from a table the nightly job filled, not computed again on every request.',
+            ranker: 'Visitors the nightly job has never seen have nothing to look up. Something has to run the model on what the request carries.',
+            worker: 'Long jobs need workers that read the queue at their own pace. Run inside the request, each one holds the caller and a server slot for seconds.',
+            blob: 'A queued job\'s result has to be stored somewhere the caller can collect it later.'
+          },
+          bad: {
+            'client>ranker': 'Callers go through the prediction API, which decides how each request is served.',
+            'client>queue': 'Callers submit jobs to the API, which checks them and returns a job ID.',
+            'queue>ranker': 'The online model servers are sized for interactive traffic. Long jobs run on the async workers.',
+            'worker>ranker': 'The online model servers are sized for interactive traffic. The async workers run the model on their own GPUs.',
+            'ranker>db': 'The online model computes per request. The precomputed table is filled by the nightly job, off-peak.',
+            'queue>blob': 'A queue holds jobs. Something has to run them and store the results: draw the workers between the two.'
+          },
+          traps: [
+            { name: 'everything online: no precomputed table, every lookup calls the model', drop: ['db'] },
+            { name: 'batch only: no online model for visitors the nightly job never saw', drop: ['ranker'] },
+            { name: 'long jobs run inside the request', drop: ['queue'], wire: [['app', 'worker']] },
+            { name: 'job queue drawn but nothing reads it', drop: ['worker'] },
+            { name: 'long jobs sent to the online model servers', drop: ['queue', 'worker'] },
+            { name: 'no load balancer in front of the prediction API', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -169,7 +352,57 @@
     ],
     explain: ['Explain how you would roll out a new version of a production model safely.', ['Registry: numbered versions with lineage; deployments resolve an alias', 'Offline validation against the current champion', 'Shadow on mirrored traffic: latency and errors with no user affected', 'Canary on a small share, compared with a control, with bounded damage', 'Automatic rollback on alarms, with the old version kept ready']],
     duck: ['The new model scored better in testing. Why not just swap it in?', 'What is the difference between a shadow and a canary, and why bother with both?'],
-    lab: { type: 'order', brief: 'Order the rollout of a new model version.', items: ['Register the trained model as a new version, with its lineage', 'Validate it offline against the current champion', 'Shadow: send it a copy of live traffic and discard its responses', 'Canary: serve a small share of real traffic, with alarms set', 'Shift the rest of the traffic and move the alias', 'Keep the old version deployed until the bake period ends'] }
+    lab: { type: 'seq', parts: [
+      { type: 'order', brief: 'Order the rollout of a new model version.', items: ['Register the trained model as a new version, with its lineage', 'Validate it offline against the current champion', 'Shadow: send it a copy of live traffic and discard its responses', 'Canary: serve a small share of real traffic, with alarms set', 'Shift the rest of the traffic and move the alias', 'Keep the old version deployed until the bake period ends'] },
+      { type: 'diagram', brief: 'Draw a blue/green rollout of a new model version at 2,000 predictions a second: a router sends everything to version 8, the new champion, and version 8 fails partway through the test. Only a rollback that is as quick as a router change keeps the predictions flowing.',
+        labels: { router: 'Endpoint router (alias "champion")', app: 'Model v8 (new, green)', app2: 'Model v7 (previous, blue)', db: 'Model registry', blob: 'Model artefact store (weights)' },
+        required: ['client', 'router', 'app', 'app2'],
+        edges: [['client', 'router'], ['router', 'app'], ['router', 'app2']],
+        layout: { client: [10, 190], router: [240, 190], app: [480, 70], app2: [480, 310] },
+        why: {
+          router: 'Sends every prediction to the version the champion alias points at. When version 8\'s alarms trip it switches back to version 7, so a rollback is a router change, not a redeploy.',
+          app: 'Version 8, the new champion, takes all the traffic once the alias moves. It fails during the test.',
+          app2: 'Version 7 stays deployed, warm and sized for the full load until the bake period ends. That is the price of blue/green: double capacity during the rollout, in exchange for a rollback in seconds.'
+        },
+        decoys: {
+          db: 'Deployments resolve the alias when a version is rolled out. Asking the registry on every prediction makes it part of the request path, and its outages prediction outages.',
+          blob: 'Weights are loaded when a version is deployed. A rollback that has to reload version 7 from the artefact store is a redeploy that takes minutes, in the middle of an incident.'
+        },
+        sim: {
+          load: '2,000 predictions a second (an assumption). Each version alone can carry the full load. Version 8 crashes 4 seconds into the test, and its alarms switch the router back within half a second (an assumption).',
+          scale: 10,
+          goals: { errors: 5, p99: 200 },
+          faults: [{ atMs: 9000, action: 'inject', nodeId: 'app', kind: 'crash' }],
+          flows: [
+            { label: 'Predictions', rps: 2000, needs: ['app'],
+              hops: [['client', 'router'], ['client', 'app', { instead: 'router' }], ['router', 'app'], ['router', 'app2'], ['app', 'db'], ['app2', 'db']] }
+          ],
+          parts: {
+            router: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024, failoverMs: 500 } },
+            app: { cfg: { instances: 6, capacity: 4, serviceMs: 40, serviceCv: 0.3, queueLimit: 64 }, fullWhy: 'Each prediction holds a model slot for about 40 ms.' },
+            app2: { cfg: { instances: 6, capacity: 4, serviceMs: 40, serviceCv: 0.3, queueLimit: 64 }, fullWhy: 'The previous version has to be sized for the full load, because a rollback hands it everything at once.' },
+            db: { cfg: { capacity: 4, serviceMs: 25, serviceCv: 0.5, queueLimit: 64, lockMs: 0 }, fullWhy: 'The registry is built for deploys and alias moves, a few a day. Asked on every prediction, it becomes the bottleneck.' }
+          },
+          needWhy: {
+            app: 'Nothing serves the new version. A rollout needs the new version deployed and receiving the traffic.'
+          },
+          bad: {
+            'client>app2': 'Clients call one stable endpoint. Which version answers is the router\'s decision, so it can be changed in one place.',
+            'app>app2': 'The two versions are independent fleets. Version 8 failing must not take version 7 with it.',
+            'app2>app': 'The two versions are independent fleets. Version 7 never calls version 8.',
+            'router>db': 'The router follows the alias it was given at deploy time. It does not ask the registry per request.',
+            'router>blob': 'The router forwards predictions. Weights are loaded when a version is deployed.',
+            'app>blob': 'A deployed version keeps its weights in memory. It does not read them per prediction.',
+            'app2>blob': 'A deployed version keeps its weights in memory. It does not read them per prediction.'
+          },
+          traps: [
+            { name: 'version 7 torn down once version 8 took the traffic', drop: ['app2'] },
+            { name: 'router that knows only version 8', cut: [['router', 'app2']] },
+            { name: 'no router: clients call version 8 directly', drop: ['router'], wire: [['client', 'app']] },
+            { name: 'both versions ask the registry on every prediction', add: ['db'], wire: [['app', 'db'], ['app2', 'db']] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -256,11 +489,72 @@
     ],
     explain: ['Explain how you would design a vector search service for 100 million items.', ['Exact search is linear, so use an approximate index and measure recall', 'HNSW vs IVF: recall, memory and build time', 'Query-time settings trade recall for latency (ef_search, probes)', 'Memory: N × dimensions × 4 bytes plus the index; quantization', 'Filtering, and re-embedding everything when the model changes']],
     duck: ['If the search can miss the best match, why would anyone accept that?', 'We changed the model that makes the vectors. Why do all the old ones have to be redone?'],
-    lab: { type: 'estimate', brief: 'Size a vector index.', fixed: [
-      { q: '10 million vectors of 768 float32 dimensions. Raw storage in GB?', a: 30.7, unit: 'GB', tol: 0.1, how: '10,000,000 × 768 × 4 bytes = 30.7 GB.' },
-      { q: 'HNSW with M = 16 adds M × 2 × 4 bytes of links per vector. Extra GB for those 10 million vectors?', a: 1.28, unit: 'GB', tol: 0.1, how: '16 × 2 × 4 = 128 bytes per vector × 10M = 1.28 GB. The vectors, not the graph, are what fill the memory.' },
-      { q: 'An IVF index has 3,000 lists and a query probes 30 of them. What percentage of the vectors is compared?', a: 1, unit: '%', tol: 0.1, how: '30 ÷ 3,000 = 1%. That is the speed-up, and also why a neighbour in an unprobed list is missed.' },
-      { q: 'Product quantization stores 64 bytes per vector instead of 3,072. How many times smaller is that?', a: 48, unit: '×', tol: 0.05, how: '3,072 ÷ 64 = 48. The 30.7 GB collection becomes about 0.64 GB, with less precise distances.' }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'Size a vector index.', fixed: [
+        { q: '10 million vectors of 768 float32 dimensions. Raw storage in GB?', a: 30.7, unit: 'GB', tol: 0.1, how: '10,000,000 × 768 × 4 bytes = 30.7 GB.' },
+        { q: 'HNSW with M = 16 adds M × 2 × 4 bytes of links per vector. Extra GB for those 10 million vectors?', a: 1.28, unit: 'GB', tol: 0.1, how: '16 × 2 × 4 = 128 bytes per vector × 10M = 1.28 GB. The vectors, not the graph, are what fill the memory.' },
+        { q: 'An IVF index has 3,000 lists and a query probes 30 of them. What percentage of the vectors is compared?', a: 1, unit: '%', tol: 0.1, how: '30 ÷ 3,000 = 1%. That is the speed-up, and also why a neighbour in an unprobed list is missed.' },
+        { q: 'Product quantization stores 64 bytes per vector instead of 3,072. How many times smaller is that?', a: 48, unit: '×', tol: 0.05, how: '3,072 ÷ 64 = 48. The 30.7 GB collection becomes about 0.64 GB, with less precise distances.' }
+      ] },
+      { type: 'diagram', brief: 'Draw a similarity search service at peak: 2,000 queries a second, each embedded and then answered from an approximate index, while a bulk import sends 1,500 new and changed documents a second to be embedded and written to that index.',
+        labels: { lb: 'Load balancer', app: 'Search API', ranker: 'Query embedding model (GPU)', index: 'Vector index (HNSW, approximate)', queue: 'Documents to embed', worker: 'Embedding workers (batch, same model)', db: 'Vector table (exact scan)', search: 'Keyword search index' },
+        required: ['client', 'lb', 'app', 'ranker', 'index', 'queue', 'worker'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'ranker'], ['app', 'index'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'index']],
+        layout: { client: [10, 190], lb: [165, 190], app: [320, 190], ranker: [480, 40], index: [630, 190], queue: [320, 340], worker: [480, 340] },
+        why: {
+          lb: 'Spreads queries and document uploads over the search API fleet.',
+          app: 'Has the query embedded, asks the index for the nearest neighbours, and returns them. A document upload is put on the queue and acknowledged at once.',
+          ranker: 'Turns each query into a vector with the same model that embedded the documents. Vectors from two models are not comparable.',
+          index: 'Approximate nearest-neighbour search: it looks at a small part of the collection instead of every vector, and gives up a little recall for it. Recall is measured, and ef_search is tuned against it.',
+          queue: 'Holds documents waiting to be embedded, so a bulk import waits here instead of slowing the queries.',
+          worker: 'Embed documents in large batches on their own GPUs, with the same model the queries use, and write the vectors to the index.'
+        },
+        decoys: {
+          db: 'An exact scan compares every query with every stored vector, so its cost grows with the collection. At this size and rate it cannot keep up.',
+          search: 'Keyword search matches words. Finding items with a similar meaning is a nearest-neighbour search over vectors.'
+        },
+        sim: {
+          load: '2,000 queries a second, and 1,500 documents a second to embed while a bulk import runs (an assumption). Embedding a query takes about 10 ms and an approximate search a few milliseconds; embedding a document takes about 300 ms in a batch, and an exact scan about 200 ms (assumptions).',
+          scale: 10,
+          goals: { errors: 1, p99: 100 },
+          flows: [
+            { label: 'Similarity queries', rps: 2000, needs: ['ranker', 'index'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'ranker'], ['app', 'index'], ['app', 'db', { instead: 'index' }], ['app', 'search']] },
+            { label: 'Documents to embed', rps: 1500, needs: ['worker', 'index'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'queue'], ['app', 'worker', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'index'], ['worker', 'db', { instead: 'index' }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 6, capacity: 4, serviceMs: 8, serviceCv: 0.5, queueLimit: 128 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of the search API spreads requests over its fleet, so every request lands on one server.', fullWhy: 'A request holds its slot until everything it called has answered. Is a document being embedded while its uploader waits?' },
+            ranker: { cfg: { instances: 4, capacity: 8, serviceMs: 10, serviceCv: 0.3, queueLimit: 64 }, fullWhy: 'Sized for 2,000 short queries a second.' },
+            index: { cfg: { capacity: 64, serviceMs: 5, serviceCv: 0.4, queueLimit: 256 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 8, capacity: 8, serviceMs: 300, serviceCv: 0.3 }, fullWhy: 'Embedding a document holds a worker for about 300 ms.' },
+            db: { cfg: { capacity: 32, serviceMs: 200, serviceCv: 0.4, queueLimit: 256, lockMs: 0 }, fullWhy: 'An exact scan compares the query with every stored vector, so it slows down as the collection grows. An approximate index looks at a small part of it.' },
+            search: { cfg: { capacity: 64, serviceMs: 5, serviceCv: 0.4, queueLimit: 256 } }
+          },
+          needWhy: {
+            ranker: 'A query has to be embedded, with the same model as the documents, before it can be compared with them.',
+            index: 'Nothing finds the nearest vectors. The documents\' vectors have to land in an index the queries search.',
+            worker: 'Documents need workers that embed them at their own pace and write the vectors to the index.'
+          },
+          bad: {
+            'client>index': 'Clients send text, not vectors. The search API has the query embedded first.',
+            'client>ranker': 'Clients call the search API, which embeds the query and searches the index.',
+            'client>queue': 'Documents are uploaded through the search API, which checks them first.',
+            'ranker>index': 'The search API makes both calls: the model turns the query into a vector, and the API asks the index with it.',
+            'queue>index': 'A queue holds documents. Something has to embed them first: draw the workers between the two.',
+            'worker>ranker': 'The query model servers are sized for short queries. Documents are embedded on the workers\' own GPUs, so a bulk import never slows a query.'
+          },
+          traps: [
+            { name: 'exact search: every query scans every vector', drop: ['index'], add: ['db'], wire: [['app', 'db'], ['worker', 'db']] },
+            { name: 'documents embedded inside the upload request', drop: ['queue'], wire: [['app', 'worker']] },
+            { name: 'queries never embedded: no query model', drop: ['ranker'] },
+            { name: 'documents queued but nothing embeds them', drop: ['worker'] },
+            { name: 'keyword search instead of a vector index', drop: ['index'], add: ['search'], wire: [['app', 'search']] },
+            { name: 'no load balancer in front of the search API', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -302,9 +596,72 @@
     ],
     explain: ['Explain the architecture of a large-scale recommendation system and why it is built in stages.', ['Funnel: candidate generation → ranking → re-ranking', 'Latency is the reason: the heavy model cannot score the whole catalogue', 'Candidates from embeddings and nearest-neighbour search, from several sources', 'Feedback loops and position bias, and how to counter them', 'Cold start, and the split of work between offline, nearline and online']],
     duck: ['Why not just run your best model on everything?', 'If the system only learns from what it showed me, how does it ever find out I like something new?'],
-    lab: { type: 'sort', brief: 'Which stage does this belong to?', buckets: ['Candidate generation', 'Ranking', 'Re-ranking'], items: [
-      ['Nearest-neighbour search over item embeddings', 0], ['A deep model scoring 300 items on user × item features', 1], ['No three posts in a row from the same author', 2], ['Cut ten million items down to a few hundred', 0],
-      ['Predict the probability of a click for each remaining item', 1], ['Remove items the user has already bought', 2], ['Add the most popular items in the user\'s country', 0], ['Boost content published in the last hour', 2]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Which stage does this belong to?', buckets: ['Candidate generation', 'Ranking', 'Re-ranking'], items: [
+        ['Nearest-neighbour search over item embeddings', 0], ['A deep model scoring 300 items on user × item features', 1], ['No three posts in a row from the same author', 2], ['Cut ten million items down to a few hundred', 0],
+        ['Predict the probability of a click for each remaining item', 1], ['Remove items the user has already bought', 2], ['Add the most popular items in the user\'s country', 0], ['Boost content published in the last hour', 2]
+      ] },
+      { type: 'diagram', brief: 'Draw the funnel for 2,000 feed requests a second: two candidate sources merged into 500 candidates, a light pre-ranker that keeps the best 150, and a heavy ranker on GPUs that scores only those 150 with features from the online store. Scoring runs in batches of 50 candidates.',
+        labels: { lb: 'Load balancer', app: 'Feed service (merge, re-rank)', index: 'ANN index (two-tower embeddings)', cache: 'Popular and fresh items', app2: 'Pre-ranker (light model)', ranker: 'Heavy ranker (GPU)', features: 'Online feature store' },
+        required: ['client', 'lb', 'app', 'index', 'cache', 'app2', 'ranker', 'features'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'index'], ['app', 'cache'], ['app', 'app2'], ['app2', 'ranker'], ['ranker', 'features']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], index: [480, 20], cache: [630, 20], app2: [480, 170], ranker: [630, 170], features: [630, 320] },
+        why: {
+          lb: 'Spreads feed requests over the feed service fleet.',
+          app: 'Asks both candidate sources at once and merges their results into about 500 candidates, sends them to the pre-ranker, then re-ranks the final list for diversity, freshness and business rules before it returns.',
+          index: 'Nearest-neighbour search from the user\'s embedding over the item embeddings of a two-tower model. It cuts millions of items to a few hundred in milliseconds.',
+          cache: 'A second candidate source, run beside the index: popular and recently published items. It also gives a user with little history something to rank.',
+          app2: 'The first pass of the ranking cascade. A small model with few features scores all 500 candidates cheaply and passes only the best 150 on.',
+          ranker: 'The heavy model with many more features per item. It can afford them because it only ever scores the 150 the pre-ranker kept.',
+          features: 'The user and item features the heavy ranker needs, read in a few milliseconds by key.'
+        },
+        decoys: {
+          warehouse: 'Training data and logs live in a warehouse. It answers far too slowly for a request with a budget of tens of milliseconds.',
+          queue: 'Nothing in this brief happens later: the whole funnel runs while the user waits for the feed.'
+        },
+        sim: {
+          load: '2,000 feed requests a second (an assumption). Each request retrieves 500 candidates, so the pre-ranker scores 10 batches of 50 (20,000 batches a second) and the heavy ranker scores 3 batches (6,000 a second). A batch takes the pre-ranker about 4 ms and the heavy ranker about 30 ms on a GPU (assumptions).',
+          scale: 50,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Feed requests', rps: 2000, needs: ['index', 'cache'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'index'], ['app', 'cache']] },
+            { label: 'Batches the pre-ranker drops (350 of the 500)', rps: 14000,
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'app2'], ['app', 'ranker', { instead: 'app2' }], ['ranker', 'features']] },
+            { label: 'Batches the heavy ranker scores (the best 150)', rps: 6000, needs: ['ranker', 'features'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'app2'], ['app', 'ranker', { instead: 'app2' }], ['app2', 'ranker'], ['ranker', 'features']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 6, capacity: 4, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the requests over the fleet, so they all reach one server however many you run.', fullWhy: 'A request holds its slot until every stage it called has answered.' },
+            index: { cfg: { capacity: 32, serviceMs: 8, serviceCv: 0.4, queueLimit: 128 } },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 1, queueLimit: 256 } },
+            app2: { cfg: { instances: 4, capacity: 8, serviceMs: 4, serviceCv: 0.4, queueLimit: 64 } },
+            ranker: { cfg: { instances: 5, capacity: 2, serviceMs: 30, serviceCv: 0.3, queueLimit: 32 }, fullWhy: 'Each batch holds a GPU slot for about 30 ms. Scoring all 500 candidates instead of the best 150 needs more than three times the fleet.' },
+            features: { cfg: { capacity: 64, serviceMs: 3, serviceCv: 0.4, queueLimit: 256 } }
+          },
+          needWhy: {
+            index: 'Without embedding retrieval nothing cuts the catalogue to a few hundred items, and no model can score millions of items inside the budget.',
+            cache: 'Several candidate sources run side by side and are merged. Without popular and fresh items, new content and users with little history are left out.',
+            ranker: 'Nothing scores the best candidates with the heavy model, so the final order rests on the light one.',
+            features: 'The heavy ranker is worth running because of its many features. They have to come from a store that answers in milliseconds.'
+          },
+          bad: {
+            'client>ranker': 'Clients never call a model directly: the feed service gathers the candidates first.',
+            'client>index': 'Clients never query the ANN index directly.',
+            'lb>ranker': 'A load balancer spreads requests over servers. It does not score candidates.',
+            'index>ranker': 'Candidates from every source are merged and pre-ranked before the heavy ranker sees any of them.',
+            'app>features': 'The feed service does not need the heavy ranker\'s features: the ranker reads them for the candidates it scores.',
+            'ranker>app2': 'The cascade runs from cheap to expensive: the light model filters first, the heavy model scores what is left.'
+          },
+          traps: [
+            { name: 'no pre-ranker: the heavy ranker scores all 500 candidates', drop: ['app2'], wire: [['app', 'ranker']] },
+            { name: 'no ANN index: nothing narrows the catalogue', drop: ['index'] },
+            { name: 'one candidate source: no popular or fresh items', drop: ['cache'] },
+            { name: 'the heavy ranker has no online feature store', drop: ['features'] },
+            { name: 'no load balancer in front of the feed service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -346,7 +703,77 @@
     ],
     explain: ['Explain how a RAG system works end to end, and where its quality and latency come from.', ['Retrieve relevant passages into the prompt; update the index, not the model', 'Offline: chunk, embed, index. Online: retrieve, rerank, assemble, generate', 'Retrieval caps quality: hybrid search, reranking, context for chunks', 'More context is not better: cost, latency, facts lost in the middle', 'Generation dominates latency: stream, cap output, cache the stable prefix']],
     duck: ['The model already knows a lot. Why does it need to look things up?', 'Why not hand it every document we have and let it sort them out?'],
-    lab: { type: 'order', brief: 'Order the life of a document and a question in a RAG system.', items: ['Split the documents into chunks of a few hundred tokens', 'Embed each chunk and store it in the index', 'A question arrives and is embedded with the same model', 'Retrieve candidate chunks by vector and keyword search', 'Rerank the candidates and keep the best few', 'Build the prompt from the instructions, the chunks and the question', 'Generate the answer and stream it to the user'] }
+    lab: { type: 'seq', parts: [
+      { type: 'order', brief: 'Order the life of a document and a question in a RAG system.', items: ['Split the documents into chunks of a few hundred tokens', 'Embed each chunk and store it in the index', 'A question arrives and is embedded with the same model', 'Retrieve candidate chunks by vector and keyword search', 'Rerank the candidates and keep the best few', 'Build the prompt from the instructions, the chunks and the question', 'Generate the answer and stream it to the user'] },
+      { type: 'diagram', brief: 'Draw both halves of a RAG system: 20 questions a second, each embedded, searched by vector and by keyword, reranked and answered by the model, and 50 changed documents a second during a bulk import, chunked, embedded with the same model and written to both indexes.',
+        labels: { lb: 'Load balancer', app: 'RAG service', features: 'Embedding model', index: 'Vector index (chunk embeddings)', search: 'Keyword index (BM25)', ranker: 'Reranker', app2: 'LLM generator (GPU)', queue: 'Ingestion queue', worker: 'Ingestion workers (chunk, embed)' },
+        required: ['client', 'lb', 'app', 'features', 'index', 'search', 'ranker', 'app2', 'queue', 'worker'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'features'], ['app', 'index'], ['app', 'search'], ['app', 'ranker'], ['app', 'app2'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'features'], ['worker', 'index'], ['worker', 'search']],
+        layout: { client: [10, 150], lb: [165, 150], app: [320, 150], app2: [480, 10], ranker: [630, 10], features: [480, 150], index: [630, 150], search: [630, 300], queue: [320, 300], worker: [480, 300] },
+        why: {
+          lb: 'Spreads questions and document uploads over the RAG service fleet.',
+          app: 'For a question: has it embedded, runs the vector and keyword searches and merges them by reciprocal rank fusion, has the reranker keep the best few chunks, builds the prompt and streams the answer back. For a document it only puts the change on the queue.',
+          features: 'Turns text into a vector. Questions and chunks must be embedded with the same model, or their vectors cannot be compared.',
+          index: 'Finds the chunks closest in meaning to the question by nearest-neighbour search over their embeddings.',
+          search: 'BM25 keyword search over the same chunks. It catches exact terms such as error codes that embeddings blur.',
+          ranker: 'A stronger model that scores the wide set of retrieved chunks against the question and keeps the best few, so the prompt stays short.',
+          app2: 'Writes the answer from the instructions, the chunks and the question. Output tokens come one at a time, so this is where nearly all of the time goes.',
+          queue: 'A document change is accepted at once and processed later, so a bulk import never takes slots that questions need.',
+          worker: 'Splits each document into chunks of a few hundred tokens, embeds them, and writes them to both indexes. Knowledge is updated here, not by retraining the model.'
+        },
+        decoys: {
+          warehouse: 'Answer quality and retrieval recall are measured offline on logged questions. Nothing on either path reads a warehouse.',
+          cdn: 'Every answer is generated for one question from the chunks it retrieved. There is nothing shared to serve from the edge.'
+        },
+        sim: {
+          load: '20 questions a second and 50 changed documents a second during a bulk import (both assumptions). A question takes about 40 ms to retrieve, 150 ms to rerank and nearly 6 s to generate, as in the quiz above, and the test times the whole answer. Chunking and embedding one document takes a worker about 4 s (an assumption).',
+          timeoutMs: 20000, warmupS: 15, windowS: 40,
+          goals: { errors: 1, p99: 10000 },
+          flows: [
+            { label: 'Questions', rps: 20, needs: ['features', 'index', 'search', 'ranker', 'app2'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'features'], ['app', 'index'], ['app', 'search'], ['app', 'ranker'], ['app', 'app2']] },
+            { label: 'Document changes', rps: 50, needs: ['worker', 'features', 'index', 'search'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'queue'], ['app', 'worker', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'features'], ['worker', 'index'], ['worker', 'search']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 4, capacity: 48, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the users over the fleet, so every question lands on one server.', fullWhy: 'A question holds its slot for the seconds its answer takes. Any other slow work done inside a request takes slots that questions need.' },
+            features: { cfg: { instances: 2, capacity: 8, serviceMs: 20, serviceCv: 0.3, queueLimit: 128 } },
+            index: { cfg: { capacity: 32, serviceMs: 40, serviceCv: 0.4, queueLimit: 128 } },
+            search: { kind: 'service', cfg: { capacity: 32, serviceMs: 20, serviceCv: 0.4, queueLimit: 128 } },
+            ranker: { cfg: { instances: 2, capacity: 8, serviceMs: 150, serviceCv: 0.3, queueLimit: 64 } },
+            app2: { cfg: { instances: 8, capacity: 24, serviceMs: 5800, serviceCv: 0.2, queueLimit: 32 }, fullWhy: 'Each answer holds a GPU slot for about 6 seconds while its tokens are generated. Longer answers, or more of them, fill the fleet.' },
+            queue: { cfg: { queueLimit: 5000 } },
+            worker: { cfg: { instances: 12, capacity: 24, serviceMs: 4000, serviceCv: 0.3, queueLimit: 64 }, fullWhy: 'A document holds a worker for about 4 seconds. The queue absorbs a bulk import and the workers work through it at their own pace.' }
+          },
+          needWhy: {
+            features: 'Questions and chunks have to be embedded, with the same model, before a vector search can compare them.',
+            index: 'Without vector search nothing finds the chunks that match the question in meaning, and every new chunk has to be written there.',
+            search: 'Embeddings miss exact terms such as error codes. Keyword search finds them, and new chunks have to reach it too.',
+            ranker: 'Without a reranker either the prompt carries every retrieved chunk, which costs time and money and buries the facts in the middle, or the best ones are cut.',
+            app2: 'Retrieval returns chunks, not an answer. Something has to write it.',
+            worker: 'Something has to chunk and embed each changed document. Until then the indexes serve the old text.'
+          },
+          bad: {
+            'client>app2': 'Clients never call the model directly: it must be given the retrieved chunks.',
+            'client>index': 'Clients never query the index directly: the question has to be embedded first.',
+            'client>queue': 'Documents are uploaded to the RAG service, which checks them before they go on the queue.',
+            'features>index': 'The embedding model returns a vector to the RAG service, which runs both searches and merges them.',
+            'index>ranker': 'Results from both searches are merged before the reranker sees them, so the RAG service calls it.',
+            'ranker>app2': 'The RAG service builds the prompt from the reranked chunks and the question, then calls the model.',
+            'queue>index': 'A queue holds document changes. Something has to chunk and embed them: draw the workers between the two.',
+            'worker>app2': 'Ingestion only chunks, embeds and indexes. The generator is only called to answer questions.'
+          },
+          traps: [
+            { name: 'vector search only: no keyword index', drop: ['search'] },
+            { name: 'no reranker: every retrieved chunk goes into the prompt', drop: ['ranker'] },
+            { name: 'documents chunked and embedded inside the upload request', drop: ['queue'], wire: [['app', 'worker']] },
+            { name: 'ingestion queue that nothing reads', drop: ['worker'] },
+            { name: 'new chunks never reach the keyword index', cut: [['worker', 'search']] },
+            { name: 'no load balancer in front of the RAG service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -480,9 +907,77 @@
     ],
     explain: ['Explain how you would build a data pipeline that feeds features to an ML model reliably.', ['A durable log decouples producers from consumers and allows replay', 'At-least-once delivery, so consumers must be idempotent', 'Schema validation plus skew and drift checks before training', 'Event time vs processing time; late data and watermarks', 'One feature definition for batch and for streaming']],
     duck: ['The model still works with the bad data. So where is the harm?', 'Something happened at two o\'clock and reached us at three. Which hour does it belong to?'],
-    lab: { type: 'sort', brief: 'What deals with this?', buckets: ['Schema validation', 'Skew or drift check', 'Idempotent consumer', 'Event-time windowing'], items: [
-      ['A column that used to hold integers now arrives as text', 0], ['The same click event is delivered twice after a restart', 2], ['A feature averages 40% higher in serving than in training', 1], ['An upload from a phone that was offline for an hour', 3],
-      ['A new value "UNKNOWN_7" appears in the country field', 0], ['Today\'s distribution of a feature is far from yesterday\'s', 1], ['A producer retries and writes the same message again', 2]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'What deals with this?', buckets: ['Schema validation', 'Skew or drift check', 'Idempotent consumer', 'Event-time windowing'], items: [
+        ['A column that used to hold integers now arrives as text', 0], ['The same click event is delivered twice after a restart', 2], ['A feature averages 40% higher in serving than in training', 1], ['An upload from a phone that was offline for an hour', 3],
+        ['A new value "UNKNOWN_7" appears in the country field', 0], ['Today\'s distribution of a feature is far from yesterday\'s', 1], ['A producer retries and writes the same message again', 2]
+      ] },
+      { type: 'diagram', brief: 'Draw the ingestion pipeline for 50,000 events a second: appended to a durable, partitioned log that two jobs read at their own pace, one keeping the online feature store fresh, the other validating every event before it lands in the warehouse that training reads. About 2% of events are malformed.',
+        labels: { lb: 'Load balancer', app: 'Event collector API', stream: 'Event log (partitioned, keyed by user)', worker: 'Streaming feature job', features: 'Online feature store', app2: 'Validation and load job', warehouse: 'Warehouse (training data)', db2: 'Quarantine (rejected events)' },
+        required: ['client', 'lb', 'app', 'stream', 'worker', 'features', 'app2', 'warehouse', 'db2'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'stream'], ['stream', 'worker'], ['worker', 'features'], ['stream', 'app2'], ['app2', 'warehouse'], ['app2', 'db2']],
+        layout: { client: [10, 160], lb: [165, 160], app: [320, 160], stream: [480, 160], worker: [630, 20], features: [630, 160], app2: [480, 320], warehouse: [630, 320], db2: [320, 320] },
+        why: {
+          lb: 'Spreads incoming event batches over the collector fleet.',
+          app: 'Accepts each event, appends it to the log keyed by user, and answers. It never waits for anything that consumes the events.',
+          stream: 'A durable, partitioned log. Events stay after they are read, and each job keeps its own offset, so one can fall behind or rewind to replay after a bug fix without affecting the other.',
+          worker: 'Windows events on event time, computes features and upserts them by key, so an event delivered twice does not count twice. Malformed events are skipped.',
+          features: 'The latest feature values, read by models at serving time.',
+          app2: 'Checks every event against the schema (columns, types, ranges, categories), drops duplicates by event ID, loads the valid ones into the warehouse and sends the rest to quarantine.',
+          warehouse: 'History for training and for the skew and drift checks. Only validated rows get here.',
+          db2: 'Rejected events, kept with the reason, so that a broken producer is found and fixed instead of quietly training the next model.'
+        },
+        decoys: {
+          queue: 'A work queue deletes each message once one consumer has handled it. Two jobs cannot each read every event, and nothing is left to replay.',
+          cache: 'Nothing here is read twice: every event is appended once and read by each job once.'
+        },
+        sim: {
+          load: '50,000 events a second, about 2% of them malformed (both assumptions), in a log with 48 partitions. The collector answers once the event is appended; the two jobs run behind it. A warehouse write takes about 40 ms.',
+          scale: 100,
+          goals: { errors: 1, p99: 50 },
+          flows: [
+            { label: 'Valid events', rps: 49000, needs: ['stream', 'worker', 'features', 'app2', 'warehouse'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'stream'], ['app', 'queue', { instead: 'stream' }], ['app', 'warehouse', { instead: ['stream', 'queue'] }], ['stream', 'worker'], ['stream', 'app2'], ['queue', 'worker'], ['queue', 'app2'], ['worker', 'features'], ['app2', 'warehouse']] },
+            { label: 'Malformed events', rps: 1000, needs: ['stream', 'app2', 'db2'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'stream'], ['app', 'queue', { instead: 'stream' }], ['app', 'warehouse', { instead: ['stream', 'queue'] }], ['stream', 'worker'], ['stream', 'app2'], ['queue', 'worker'], ['queue', 'app2'], ['app2', 'db2'], ['app2', 'warehouse', { instead: 'db2' }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 2, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the producers over the fleet, so every event lands on one server however many you run.', fullWhy: 'An event holds its slot until whatever the collector calls has answered. Appending to a log takes a millisecond; anything slower belongs behind the log.' },
+            stream: { cfg: { capacity: 256, serviceMs: 1, serviceCv: 0.2, queueLimit: 20000, partitions: 48 } },
+            worker: { cfg: { instances: 4, capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 } },
+            features: { cfg: { capacity: 64, serviceMs: 3, serviceCv: 0.4, queueLimit: 256 } },
+            app2: { cfg: { instances: 4, capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 } },
+            warehouse: { cfg: { capacity: 64, serviceMs: 40, serviceCv: 0.5, queueLimit: 256, lockMs: 0 }, fullWhy: 'A warehouse is built for large scans and loads, not for answering each event while its producer waits.' },
+            db2: { cfg: { capacity: 16, serviceMs: 10, serviceCv: 0.5, queueLimit: 64, lockMs: 0 } },
+            queue: { cfg: { queueLimit: 20000 } }
+          },
+          needWhy: {
+            stream: 'Events have to land in a durable log that keeps them after they are read. Without it producers wait on consumers, and there is nothing to replay when a job is fixed.',
+            worker: 'Something has to read the log and turn events into feature values.',
+            features: 'Models read their features here at serving time, so the feature job has to keep it current.',
+            app2: 'Every event has to pass the schema check before it can train anything. Models tolerate bad data, so their metrics will not tell you.',
+            warehouse: 'Training sets are built from the warehouse. Without the validated events there is nothing to train on.',
+            db2: 'Rejected events have to be kept somewhere with the reason, or nobody finds out which producer is sending them.'
+          },
+          bad: {
+            'client>stream': 'Producers send events to the collector API, which checks who is sending and sets the key before they are appended.',
+            'client>warehouse': 'Producers never write to the warehouse.',
+            'lb>stream': 'A load balancer spreads requests. It does not append to the log.',
+            'stream>features': 'A log holds raw events. The feature job has to compute the features: draw it between the two.',
+            'stream>warehouse': 'Nothing checks these events against the schema before they reach the training data: draw the validation job between the two.',
+            'stream>db2': 'Deciding what to reject is the validation job\'s work, not the log\'s.',
+            'app>features': 'The collector only appends. Computing features inside the request makes producers wait on consumers.',
+            'worker>warehouse': 'The validation job owns what lands in the training data, so every row there has passed the same checks.'
+          },
+          traps: [
+            { name: 'events written straight to the warehouse inside the request', drop: ['stream', 'worker', 'app2', 'db2'], wire: [['app', 'warehouse']] },
+            { name: 'event log that nothing reads', drop: ['worker', 'app2'] },
+            { name: 'a work queue instead of a log', drop: ['stream'], add: ['queue'], wire: [['app', 'queue'], ['queue', 'worker'], ['queue', 'app2']] },
+            { name: 'no validation: the log is copied straight into the warehouse', drop: ['app2', 'db2'], wire: [['stream', 'warehouse']] },
+            { name: 'no load balancer in front of the collector', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -524,9 +1019,79 @@
     ],
     explain: ['Explain how you would monitor a model in production and decide when to retrain it.', ['ML fails silently: service metrics are not enough', 'Inputs: skew against training, drift over time', 'Labels are delayed, so watch the prediction distribution as a proxy', 'Slice the metrics so that a segment cannot hide in the average', 'Staleness and feedback loops; retrain on drift or on a schedule']],
     duck: ['The service is up and fast. How can the model be "broken"?', 'You will not know the right answers for a month. What can you watch until then?'],
-    lab: { type: 'sort', brief: 'What kind of problem is this?', buckets: ['Training-serving skew', 'Drift', 'Feedback loop', 'Ordinary service fault'], items: [
-      ['Serving fills a missing value with 0; training used the mean', 0], ['A new competitor changes what customers buy', 1], ['The recommender only learns from items it chose to show', 2], ['The model server runs out of memory and restarts', 3],
-      ['The app starts sending a distance in feet; training data was in metres', 0], ['Shopping patterns shift every December', 1], ['p99 latency doubles after a dependency upgrade', 3]
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'What kind of problem is this?', buckets: ['Training-serving skew', 'Drift', 'Feedback loop', 'Ordinary service fault'], items: [
+        ['Serving fills a missing value with 0; training used the mean', 0], ['A new competitor changes what customers buy', 1], ['The recommender only learns from items it chose to show', 2], ['The model server runs out of memory and restarts', 3],
+        ['The app starts sending a distance in feet; training data was in metres', 0], ['Shopping patterns shift every December', 1], ['p99 latency doubles after a dependency upgrade', 3]
+      ] },
+      { type: 'diagram', brief: 'Draw a model service that can be monitored beyond latency and errors: 5,000 predictions a second, each logged with its features off the request path, and 500 outcomes a second that arrive days or weeks later and are joined to the predictions they belong to.',
+        labels: { lb: 'Load balancer', app: 'Prediction service', features: 'Online feature store', ranker: 'Model server', queue: 'Prediction log', worker: 'Monitoring job', db: 'Monitoring store (distributions by slice)', warehouse: 'Warehouse (predictions joined to labels)', app2: 'Outcome collector' },
+        required: ['client', 'lb', 'app', 'features', 'ranker', 'queue', 'worker', 'db', 'warehouse', 'app2'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'features'], ['app', 'ranker'], ['app', 'queue'], ['lb', 'app2'], ['app2', 'queue'], ['queue', 'worker'], ['worker', 'db'], ['worker', 'warehouse']],
+        layout: { client: [10, 150], lb: [165, 150], app: [320, 70], features: [480, 10], ranker: [630, 10], app2: [320, 230], queue: [480, 160], worker: [480, 320], db: [630, 230], warehouse: [630, 370] },
+        why: {
+          lb: 'Spreads prediction requests over the prediction service fleet, and outcome reports to the outcome collector.',
+          app: 'Reads the features, asks the model, answers, and puts the features, the prediction and a request ID on the log without waiting for anything that reads it.',
+          features: 'The feature values the model sees at serving time. These, not the training copies, are what the monitoring job has to compare with the training data.',
+          ranker: 'Serves the model. Its latency and error rate can be perfect while its predictions get worse, which is why it is not the only thing watched.',
+          queue: 'Holds what was served, so that logging never slows a prediction, and holds the outcomes as they come in.',
+          worker: 'Compares feature distributions with the training baseline (skew) and with last week (drift), tracks the distribution of predictions, and once outcomes arrive joins them to their predictions by request ID to measure quality. Everything by slice, such as country.',
+          db: 'Distributions and quality metrics per slice over time, with the training baseline, so an alert can fire when one segment moves even if the average does not.',
+          warehouse: 'Every served example with its features and, later, its label: the data for measuring quality and for the next training run.',
+          app2: 'Receives outcomes, such as whether a loan was repaid, days or weeks after the prediction, and puts them on the log.'
+        },
+        decoys: {
+          cache: 'Every prediction is made from one request\'s own features. Nothing in this brief is read twice.',
+          search: 'Nothing here is looked up by text. Outcomes are joined to their predictions by request ID.'
+        },
+        sim: {
+          load: '5,000 predictions a second and 500 outcomes a second, arriving days or weeks after their predictions (both assumptions). A prediction takes about 25 ms. A row written to the warehouse takes about 80 ms.',
+          scale: 10,
+          goals: { errors: 1, p99: 100 },
+          flows: [
+            { label: 'Predictions', rps: 5000, needs: ['features', 'ranker', 'worker', 'db', 'warehouse'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'features'], ['app', 'ranker'], ['app', 'queue'], ['app', 'worker', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'db'], ['worker', 'warehouse']] },
+            { label: 'Outcomes (labels)', rps: 500, needs: ['app2', 'worker', 'db', 'warehouse'],
+              hops: [['client', 'lb'], ['client', 'app2', { instead: 'lb' }], ['lb', 'app2'], ['app2', 'queue'], ['app2', 'worker', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'db'], ['worker', 'warehouse']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 4, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the requests over the fleet, so they all reach one server however many you run.', fullWhy: 'A prediction holds its slot until everything it called has answered. Logging that waits for the monitoring job or the warehouse makes every prediction that slow.' },
+            features: { cfg: { capacity: 64, serviceMs: 3, serviceCv: 0.4, queueLimit: 256 } },
+            ranker: { cfg: { instances: 4, capacity: 8, serviceMs: 20, serviceCv: 0.4, queueLimit: 64 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 8, capacity: 8, serviceMs: 5, serviceCv: 0.5, queueLimit: 64 } },
+            db: { cfg: { capacity: 32, serviceMs: 5, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            warehouse: { cfg: { capacity: 64, serviceMs: 80, serviceCv: 0.5, queueLimit: 256, lockMs: 0 } },
+            app2: { cfg: { instances: 4, capacity: 4, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 } }
+          },
+          needWhy: {
+            features: 'The model needs its features at serving time.',
+            ranker: 'Nothing makes the prediction.',
+            worker: 'Something has to read the log and compute the distributions. A log nobody reads is a silent failure of its own.',
+            db: 'Distributions and quality have to be kept by slice over time, or there is no baseline to alert against and a broken segment hides in the average.',
+            warehouse: 'Quality can only be measured once labels are joined to the predictions and features that were served, and the next training run needs the same rows.',
+            app2: 'Labels arrive days or weeks later. Without them nobody can tell whether predicted rates match observed rates.'
+          },
+          bad: {
+            'client>queue': 'Callers never write to the log. The prediction service logs exactly what it served.',
+            'client>ranker': 'Callers go through the prediction service, which reads the features first.',
+            'ranker>queue': 'The prediction service logs the features and the prediction together with the request ID, so that the outcome can be joined later.',
+            'app>warehouse': 'A warehouse write takes far longer than the prediction. Put the log between the two and let the monitoring job write it.',
+            'app>db': 'Distributions are computed by the monitoring job from the log, not by every prediction request.',
+            'app2>warehouse': 'Outcomes go on the log, and the monitoring job joins them to their predictions before anything is written.',
+            'queue>db': 'A log holds records. Something has to compute the distributions: draw the monitoring job between the two.',
+            'queue>warehouse': 'A log holds records. Something has to join outcomes to predictions: draw the monitoring job between the two.'
+          },
+          traps: [
+            { name: 'service metrics only: predictions are never logged', drop: ['queue', 'worker', 'db', 'warehouse'] },
+            { name: 'monitoring job called inside the prediction request', drop: ['queue'], wire: [['app', 'worker'], ['app2', 'worker']] },
+            { name: 'prediction log that nothing reads', drop: ['worker'] },
+            { name: 'labels never collected or joined to the predictions', drop: ['app2'] },
+            { name: 'no monitoring store: nothing kept by slice', drop: ['db'] },
+            { name: 'no load balancer in front of the prediction service', drop: ['lb'], wire: [['client', 'app'], ['client', 'app2']] }
+          ]
+        } }
     ] }
   });
 
@@ -615,11 +1180,63 @@
     ],
     explain: ['Explain what determines the latency and throughput of an LLM serving system, and how you would improve them.', ['Prefill, then one token at a time: latency = TTFT + tokens × time per token', 'The KV cache: memory per request limits the batch', 'Continuous vs static batching; throughput against per-user speed', 'Prefix caching cuts cost and time to first token', 'Streaming, output caps, speculative decoding, cascades, limits in tokens']],
     duck: ['Why does a long answer take so much longer than a long question?', 'The GPU still has compute to spare. Why can it not take more users?'],
-    lab: { type: 'estimate', brief: 'Size an LLM endpoint.', fixed: [
-      { q: 'Time to first token is 300 ms and each output token takes 20 ms. Seconds for a 400-token answer?', a: 8.3, unit: 'seconds', tol: 0.05, how: '0.3 + 400 × 0.02 = 8.3 s.' },
-      { q: 'A replica generates 2,400 output tokens a second across its whole batch. Answers average 300 tokens. Requests per second?', a: 8, unit: 'req/s', tol: 0.05, how: '2,400 ÷ 300 = 8. Double the answer length and the same hardware serves 4.' },
-      { q: 'The KV cache needs 0.8 MB per token. How many GB does one 4,000-token conversation hold?', a: 3.2, unit: 'GB', tol: 0.05, how: '4,000 × 0.8 MB = 3,200 MB = 3.2 GB, held for as long as the request is being generated.' },
-      { q: 'Your limit is 2M input tokens a minute. 80% of your input tokens are cache reads, which do not count. Total input tokens a minute you can send, in millions?', a: 10, unit: 'M tokens', tol: 0.05, how: 'The 2M limit covers the uncached 20%. 2M ÷ 0.2 = 10M: 2M uncached plus 8M cached.' }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'Size an LLM endpoint.', fixed: [
+        { q: 'Time to first token is 300 ms and each output token takes 20 ms. Seconds for a 400-token answer?', a: 8.3, unit: 'seconds', tol: 0.05, how: '0.3 + 400 × 0.02 = 8.3 s.' },
+        { q: 'A replica generates 2,400 output tokens a second across its whole batch. Answers average 300 tokens. Requests per second?', a: 8, unit: 'req/s', tol: 0.05, how: '2,400 ÷ 300 = 8. Double the answer length and the same hardware serves 4.' },
+        { q: 'The KV cache needs 0.8 MB per token. How many GB does one 4,000-token conversation hold?', a: 3.2, unit: 'GB', tol: 0.05, how: '4,000 × 0.8 MB = 3,200 MB = 3.2 GB, held for as long as the request is being generated.' },
+        { q: 'Your limit is 2M input tokens a minute. 80% of your input tokens are cache reads, which do not count. Total input tokens a minute you can send, in millions?', a: 10, unit: 'M tokens', tol: 0.05, how: 'The 2M limit covers the uncached 20%. 2M ÷ 0.2 = 10M: 2M uncached plus 8M cached.' }
+      ] },
+      { type: 'diagram', brief: 'Draw an LLM endpoint for 100 requests a second with a cascade: every request goes to a small model first, and the 1 in 5 whose answer is judged unreliable is escalated to a large model that takes four times as long. Use the replica figures you just estimated for the large model.',
+        labels: { gateway: 'API gateway (keys, token limits)', app: 'Router (cascade)', app2: 'Small model replicas (GPU)', ranker: 'Large model replicas (GPU)' },
+        required: ['client', 'gateway', 'app', 'app2', 'ranker'],
+        edges: [['client', 'gateway'], ['gateway', 'app'], ['app', 'app2'], ['app', 'ranker']],
+        layout: { client: [10, 170], gateway: [165, 170], app: [320, 170], app2: [500, 60], ranker: [500, 280] },
+        why: {
+          gateway: 'Checks each key and counts its usage against limits set in tokens per minute, not only in requests, then spreads the requests over the routers.',
+          app: 'Runs the cascade: asks the small model first, scores whether its answer is reliable, and only if not asks the large model. It holds each request while its answer streams back.',
+          app2: 'A cheaper, faster model that answers most requests well enough. Every request starts here.',
+          ranker: 'The large model for the hard requests. Each answer holds KV-cache memory for its whole stream, so a replica runs only about 50 at once.'
+        },
+        decoys: {
+          cache: 'Prefix caching reuses the KV cache of a shared prompt prefix inside each replica. A separate cache box in front of the replicas does not hold that state.',
+          queue: 'Every request here has a user watching its answer stream. Queuing them behind each other only adds to time to first token.'
+        },
+        sim: {
+          load: '100 requests a second with answers of about 300 tokens, 80 answered by the small model and 20 escalated (assumptions). The large model takes 300 ms to the first token and 20 ms a token, as in the estimate: 6.3 s an answer, and a replica finishes 8 answers a second, so it holds about 50 streams at once. The small model takes about 1.6 s an answer and holds 64 streams a replica (assumptions).',
+          timeoutMs: 30000, warmupS: 15, windowS: 40,
+          goals: { errors: 1, p99: 12000 },
+          flows: [
+            { label: 'Requests the small model answers', rps: 80, needs: ['app', 'app2'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['gateway', 'ranker', { instead: 'app' }], ['app', 'app2'], ['app', 'ranker', { instead: 'app2' }]] },
+            { label: 'Requests escalated to the large model', rps: 20, needs: ['app', 'app2', 'ranker'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['gateway', 'ranker', { instead: 'app' }], ['app', 'app2'], ['app', 'ranker']] }
+          ],
+          parts: {
+            gateway: { cfg: { capacity: 512, serviceMs: 2, queueLimit: 1024, rateLimitRps: 1000, burst: 1000, authFailRate: 0 } },
+            app: { cfg: { instances: 4, capacity: 128, serviceMs: 3, serviceCv: 0.5, queueLimit: 128 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of it spreads the callers over the routers, so every stream lands on one router however many you run.', fullWhy: 'A router holds a slot for as long as the answer streams through it.' },
+            app2: { cfg: { instances: 4, capacity: 64, serviceMs: 1600, serviceCv: 0.2, queueLimit: 32 } },
+            ranker: { cfg: { instances: 5, capacity: 50, serviceMs: 6300, serviceCv: 0.2, queueLimit: 32 }, fullWhy: 'Each answer holds a slot of KV-cache memory for about 6 seconds. Five replicas finish about 40 answers a second: twice the escalated load, and far short of all of it.' }
+          },
+          needWhy: {
+            app: 'Something has to run the cascade: try the small model, judge its answer, and escalate only when it is not good enough.',
+            app2: 'Without a small model every request costs a large-model answer, four times the GPU time.',
+            ranker: 'Some requests are too hard for the small model. Without a large one to escalate to, their unreliable answers are returned as they are.'
+          },
+          bad: {
+            'client>app2': 'Clients never reach a replica directly: nothing would check their key or count their tokens.',
+            'client>ranker': 'Clients never reach a replica directly: nothing would check their key or count their tokens.',
+            'gateway>app2': 'The gateway checks keys and limits. Deciding which model answers is the router\'s job.',
+            'app2>ranker': 'Replicas only generate. Judging an answer and escalating is the router\'s job.',
+            'ranker>app2': 'The cascade starts with the cheap model, not the expensive one.'
+          },
+          traps: [
+            { name: 'no cascade: every request goes to the large model', drop: ['app2'], wire: [['app', 'ranker']] },
+            { name: 'small model only: hard requests have nowhere to go', drop: ['ranker'] },
+            { name: 'no router: the gateway sends everything to the large model', drop: ['app', 'app2'], wire: [['gateway', 'ranker']] },
+            { name: 'no gateway in front of the routers', drop: ['gateway'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 })(SD.T);
