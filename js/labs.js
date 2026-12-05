@@ -641,7 +641,9 @@
     cache: ['⚡', 'Cache'], db: ['🗄️', 'Database'], replica: ['📚', 'Read replica'], queue: ['📨', 'Queue'], worker: ['🛠️', 'Workers'],
     blob: ['🪣', 'Object storage'], search: ['🔎', 'Search index'], ws: ['🔌', 'WebSocket server'], idgen: ['🔢', 'ID generator'],
     ledger: ['📒', 'Ledger'], psp: ['🏦', 'Card processor (external)'],
-    index: ['🧭', 'Candidate index (ANN)'], features: ['🧮', 'Online feature store'], ranker: ['🧠', 'Ranking model (GPU)'], warehouse: ['🏛️', 'Warehouse (offline store)']
+    index: ['🧭', 'Candidate index (ANN)'], features: ['🧮', 'Online feature store'], ranker: ['🧠', 'Ranking model (GPU)'], warehouse: ['🏛️', 'Warehouse (offline store)'],
+    shards: ['🧱', 'Sharded database'], stream: ['📜', 'Event log (stream)'], topic: ['📣', 'Pub/sub topic'], autoscaler: ['📈', 'Autoscaler'], router: ['🌐', 'Global traffic router'],
+    app2: ['🧩', 'Second app service'], db2: ['🗄️', 'Second database']
   };
   var NS = 'http://www.w3.org/2000/svg';
   function svg(tag, attrs) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); return e; }

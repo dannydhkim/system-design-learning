@@ -33,14 +33,63 @@
     ],
     explain: ['Explain why the database tends to be the bottleneck and the order in which you would address it.', ['Stateless tiers scale out; shared state does not', 'What runs out (connections, I/O, locks…)', 'The ladder: index → pool → vertical → cache → replicas → shard', 'Climb only as far as the numbers demand']],
     duck: ['Why can\'t you just run ten copies of the database like you do with web servers?', 'What would you try before splitting the data up?'],
-    lab: {
-      type: 'estimate', brief: 'One PostgreSQL primary is struggling. Put numbers on the cheap rungs of the ladder before reaching for sharding.', fixed: [
-        { q: '40 app servers each keep a pool of 25 connections open to one PostgreSQL primary, which is left at the default max_connections of 100. How many times the limit do they ask for?', a: 10, unit: '×', tol: 0, how: '40 × 25 = 1,000 connections against 100 allowed: 10×. Each connection is a server process, so raising the limit is not free either. A pooler multiplexes the 1,000 clients onto a few server connections.' },
-        { q: 'Behind a transaction-mode pooler the app runs 6,000 transactions a second at peak, and each holds its server connection for 5 ms. About how many server connections are busy at any moment?', a: 30, unit: 'connections', tol: 0.1, how: 'In transaction mode a server connection is assigned only for the length of a transaction: 6,000/s × 0.005 s = 30 busy on average. A pool of a few dozen, with headroom for bursts, serves all 1,000 clients.' },
-        { q: 'The primary runs at 85% CPU, and one dashboard query accounts for 70% of that. An index makes the query nearly free. Roughly what CPU is left?', a: 25.5, unit: '% CPU', tol: 0.1, how: '70% of 85 = 59.5 points spent on that query; 85 − 59.5 = 25.5%. The cheapest rung removed most of the load, and nothing further up the ladder is needed yet.' },
-        { q: 'The primary serves 20,000 reads a second. A cache with a 90% hit ratio goes in front of it. How many reads a second still reach the primary?', a: 2000, unit: 'reads/s', tol: 0.05, how: '20,000 × (1 − 0.9) = 2,000/s. Read replicas only earn their place if that remainder is still more than the primary can serve.' }
-      ]
-    }
+    lab: { type: 'seq', parts: [
+      { type: 'estimate', brief: 'One PostgreSQL primary is struggling. Put numbers on the cheap rungs of the ladder before reaching for sharding.', fixed: [
+          { q: '40 app servers each keep a pool of 25 connections open to one PostgreSQL primary, which is left at the default max_connections of 100. How many times the limit do they ask for?', a: 10, unit: '×', tol: 0, how: '40 × 25 = 1,000 connections against 100 allowed: 10×. Each connection is a server process, so raising the limit is not free either. A pooler multiplexes the 1,000 clients onto a few server connections.' },
+          { q: 'Behind a transaction-mode pooler the app runs 6,000 transactions a second at peak, and each holds its server connection for 5 ms. About how many server connections are busy at any moment?', a: 30, unit: 'connections', tol: 0.1, how: 'In transaction mode a server connection is assigned only for the length of a transaction: 6,000/s × 0.005 s = 30 busy on average. A pool of a few dozen, with headroom for bursts, serves all 1,000 clients.' },
+          { q: 'The primary runs at 85% CPU, and one dashboard query accounts for 70% of that. An index makes the query nearly free. Roughly what CPU is left?', a: 25.5, unit: '% CPU', tol: 0.1, how: '70% of 85 = 59.5 points spent on that query; 85 − 59.5 = 25.5%. The cheapest rung removed most of the load, and nothing further up the ladder is needed yet.' },
+          { q: 'The primary serves 20,000 reads a second. A cache with a 90% hit ratio goes in front of it. How many reads a second still reach the primary?', a: 2000, unit: 'reads/s', tol: 0.05, how: '20,000 × (1 − 0.9) = 2,000/s. Read replicas only earn their place if that remainder is still more than the primary can serve.' }
+        ]
+      },
+      { type: 'diagram', brief: 'The app tier already runs 20 servers behind a load balancer, and the one PostgreSQL primary is what runs out. Draw a design that carries 20,000 reads and 1,000 writes a second, and climb only as far up the ladder as the numbers need.',
+        labels: { client: 'Users', lb: 'Load balancer', app: 'App servers (20)', cache: 'Cache', db: 'PostgreSQL primary', replica: 'Read replica', shards: 'Sharded database' },
+        required: ['client', 'lb', 'app', 'cache', 'db'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'cache'], ['app', 'db']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], cache: [480, 50], db: [630, 170] },
+        why: {
+          lb: 'Spreads requests over the 20 app servers. Stateless servers scale by adding copies, and this tier already has plenty.',
+          app: 'Reads the cache first and only goes to the database on a miss. Writes go straight to the primary.',
+          cache: 'Answers 90% of reads from memory, so 20,000 reads a second become about 2,000 at the database. This is the rung the numbers call for.',
+          db: 'The one shared truth. It cannot simply be copied like an app server, so it takes every write and only the reads the cache misses.'
+        },
+        decoys: {
+          replica: 'After the cache, about 2,000 reads a second reach the primary, and it serves them alongside the writes. Replicas only earn their place if that remainder is still more than the primary can serve.',
+          shards: 'Writes are light here, and sharding is the last rung: it makes cross-shard queries and rebalancing permanent costs. The numbers do not call for it.'
+        },
+        sim: {
+          load: '20,000 reads a second, from the estimate above, and 1,000 writes a second (an assumption). The cache hits 90% of the time. The primary serves about 4,000 queries a second (an assumption).',
+          scale: 20,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Reads', rps: 20000, aside: ['cache', 'db'], needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'cache'], ['app', 'db']] },
+            { label: 'Writes', rps: 1000, needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'cache', { instead: 'db' }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 20, capacity: 4, serviceMs: 4, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so every request lands on one of the 20 servers.', fullWhy: 'A request holds its slot until the cache or the database answers.' },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 0.9, queueLimit: 512 } },
+            db: { cfg: { capacity: 4, serviceMs: 20, serviceCv: 0.5, queueLimit: 64, lockMs: 0 }, fullWhy: 'Adding app servers does not help: every one of them asks this same database, and it holds the one shared truth, so it cannot simply be copied.' }
+          },
+          needWhy: {
+            db: 'The cache is a copy that can be evicted or lost. Writes have to reach the database, and a read the cache misses has nowhere else to go.'
+          },
+          bad: {
+            'client>db': 'Users never talk to the database directly: the app servers do.',
+            'client>cache': 'Users never read the cache directly: the app servers do.',
+            'lb>db': 'A load balancer spreads requests over the app servers. It does not run queries.',
+            'lb>cache': 'A load balancer spreads requests over the app servers. It does not read the cache.',
+            'cache>db': 'In cache-aside the app reads the database on a miss and puts the result in the cache. The cache never calls the database itself.'
+          },
+          traps: [
+            { name: 'more app servers and nothing in front of the database', drop: ['cache'] },
+            { name: 'cache drawn, but the app still reads the database', cut: [['app', 'cache']] },
+            { name: 'writes sent to the cache instead of the database', cut: [['app', 'db']] },
+            { name: 'no load balancer: one app server takes everything', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -80,10 +129,65 @@
     ],
     explain: ['Explain the difference between B-tree and LSM-tree storage and when you would want each.', ['B-tree: in-place sorted pages, good reads', 'LSM: append, flush, compact — good writes', 'The read cost of LSM and Bloom filters (or compaction cost)', 'Ties the choice to workload (or OLTP vs OLAP)']],
     duck: ['Why are writes faster in an LSM tree?', 'If LSM is faster to write, what do you give up?'],
-    lab: {
-      type: 'sort', brief: 'Which storage structure?', buckets: ['B-tree', 'LSM tree'],
-      items: [['Updates pages in place', 0], ['Memtable flushed to immutable sorted files', 1], ['Background compaction merges files', 1], ['Bloom filters skip files on reads', 1], ['Default index in PostgreSQL and MySQL/InnoDB', 0], ['Best fit for very write-heavy ingest', 1], ['Predictable point and range read latency', 0], ['Used by Cassandra and RocksDB', 1]]
-    }
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Which storage structure?', buckets: ['B-tree', 'LSM tree'],
+        items: [['Updates pages in place', 0], ['Memtable flushed to immutable sorted files', 1], ['Background compaction merges files', 1], ['Bloom filters skip files on reads', 1], ['Default index in PostgreSQL and MySQL/InnoDB', 0], ['Best fit for very write-heavy ingest', 1], ['Predictable point and range read latency', 0], ['Used by Cassandra and RocksDB', 1]]
+      },
+      { type: 'diagram', brief: 'Draw a shop where checkouts write orders and read a few rows each, while the finance team\'s dashboards add up revenue over every order: 2,000 checkouts a second and 10 dashboard queries a second.',
+        labels: { client: 'Shoppers and analysts', app: 'Checkout service', db: 'Orders database (OLTP, rows)', queue: 'Order events', worker: 'Loader', warehouse: 'Warehouse (OLAP, columns)', app2: 'Reporting service', cache: 'Cache', shards: 'Sharded database' },
+        required: ['client', 'app', 'db', 'queue', 'worker', 'warehouse', 'app2'],
+        edges: [['client', 'app'], ['client', 'app2'], ['app', 'db'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'warehouse'], ['app2', 'warehouse']],
+        layout: { client: [10, 170], app: [165, 80], db: [320, 10], queue: [320, 170], worker: [480, 170], warehouse: [630, 250], app2: [165, 300] },
+        why: {
+          app: 'Runs each checkout as a short transaction against the orders database, then publishes the order as an event and replies.',
+          db: 'A row store built for many small transactions that touch a few rows each. It only ever sees checkout work.',
+          queue: 'Holds each order event, so the checkout never waits for the warehouse.',
+          worker: 'Reads the events and loads the orders into the warehouse in the background. This is what fed asynchronously means.',
+          warehouse: 'A column store: a query that adds up one column over millions of orders reads only the columns it needs.',
+          app2: 'Runs the dashboard queries against the warehouse, never against the orders database.'
+        },
+        decoys: {
+          cache: 'A cache answers repeated reads of the same key. A dashboard aggregates a few columns over every order: a different workload that needs a different engine.',
+          shards: 'The orders database keeps up with the checkouts. The trouble is the shape of the dashboard work, not the size of the data.'
+        },
+        sim: {
+          load: '2,000 checkouts a second and 10 dashboard queries a second (both assumptions). Each order is also copied into the warehouse, which takes about 60 ms per order (an assumption): fine in the background, too slow inside a checkout.',
+          scale: 10,
+          goals: { errors: 1, p99: 50 },
+          flows: [
+            { label: 'Checkouts', rps: 2000, needs: ['db', 'warehouse'],
+              hops: [['client', 'app'], ['app', 'db'], ['app', 'queue'], ['app', 'warehouse', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'warehouse']] },
+            { label: 'Dashboard queries', rps: 10, needs: ['warehouse'],
+              hops: [['client', 'app2'], ['client', 'app', { instead: 'app2' }], ['app2', 'warehouse'], ['app2', 'db', { instead: 'warehouse' }], ['app', 'warehouse'], ['app', 'db', { instead: 'warehouse' }]] }
+          ],
+          parts: {
+            app: { cfg: { instances: 8, capacity: 8, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, fullWhy: 'A checkout holds its slot until everything it calls has answered.' },
+            app2: { cfg: { instances: 2, capacity: 8, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 } },
+            db: { cfg: { capacity: 8, serviceMs: 5, serviceCv: 0.5, queueLimit: 64, lockMs: 0 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 4, capacity: 8, serviceMs: 2, serviceCv: 0.5 } },
+            warehouse: { cfg: { capacity: 32, serviceMs: 60, serviceCv: 0.5, queueLimit: 256, lockMs: 0 }, fullWhy: 'A column store is built for large scans and loads, not for answering inside a checkout.' }
+          },
+          needWhy: {
+            db: 'Each checkout is a transaction on a few rows, and that needs the row store.',
+            warehouse: 'Every order has to be copied into the warehouse, and the dashboards belong there: adding up revenue over every order scans a few columns across many rows. On the orders database that scan reads whole rows and starves the checkouts.'
+          },
+          bad: {
+            'client>db': 'Nobody talks to a database directly: the services do.',
+            'client>warehouse': 'Analysts go through the reporting service, which runs the queries.',
+            'app>warehouse': 'Writing each order into the warehouse inside the checkout makes every shopper wait for a store built for scans. Publish an event and let the loader do it.',
+            'app2>db': 'This is the pitfall: dashboard scans on the transactional database starve the checkouts.',
+            'db>warehouse': 'Something has to carry each order across. Here the checkout publishes an event and the loader copies it.',
+            'worker>db': 'The loader copies orders into the warehouse. The order is already in the orders database.'
+          },
+          traps: [
+            { name: 'no warehouse: dashboards scan the orders database', drop: ['warehouse', 'queue', 'worker'], wire: [['app2', 'db']] },
+            { name: 'warehouse kept, but dashboards still query the orders database', cut: [['app2', 'warehouse']], wire: [['app2', 'db']] },
+            { name: 'each order written into the warehouse inside the checkout', drop: ['queue', 'worker'], wire: [['app', 'warehouse']] },
+            { name: 'order events that nothing loads', drop: ['worker'] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -126,7 +230,54 @@
     ],
     explain: ['Explain how you would add a cache to a read-heavy service and what can go wrong.', ['Cache-aside (or another pattern) described correctly', 'Invalidation: TTL and/or delete on write', 'Hit ratio determines database load', 'A failure mode: stampede, cold start or staleness']],
     duck: ['How does the cache know when its copy is out of date?', 'What happens to the database when the cache is suddenly empty?'],
-    lab: { type: 'sim', sim: 'cache' }
+    lab: { type: 'seq', parts: [
+      { type: 'sim', sim: 'cache' },
+      { type: 'diagram', brief: 'Put the cache from the simulator into a design: 5,000 product reads a second against a database that handles 800, plus 100 price updates a second that must not leave a stale price in the cache for long.',
+        labels: { client: 'Shoppers', app: 'Product service', cache: 'Cache (cache-aside, TTL)', db: 'Product database', replica: 'Read replica' },
+        required: ['client', 'app', 'cache', 'db'],
+        edges: [['client', 'app'], ['app', 'cache'], ['app', 'db']],
+        layout: { client: [10, 170], app: [240, 170], cache: [480, 40], db: [480, 300] },
+        why: {
+          app: 'On a read it asks the cache first; on a miss it reads the database and puts the result in the cache. On an update it writes the database, then deletes the cached key.',
+          cache: 'Answers 95% of reads, so the database sees one twentieth of them. Entries carry a TTL, and a deleted key is simply refilled by the next read.',
+          db: 'The source of truth. It sees every update and only the reads the cache misses: 250 a second instead of 5,000.'
+        },
+        decoys: {
+          replica: 'At 95% hits the database serves about 250 reads a second, well within its 800. A replica would copy the whole database to answer reads the cache already answers from memory.'
+        },
+        sim: {
+          load: '5,000 reads a second against a database that serves about 800 queries a second, the numbers from the simulator above. The cache hits 95% of the time, as in the say-it line. 100 price updates a second (an assumption) each write the database and delete one cached key.',
+          scale: 10,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Product reads', rps: 5000, aside: ['cache', 'db'], needs: ['db'],
+              hops: [['client', 'app'], ['app', 'cache'], ['app', 'db']] },
+            { label: 'Price updates', rps: 100, needs: ['db', 'cache'],
+              hops: [['client', 'app'], ['app', 'db'], ['app', 'cache']] }
+          ],
+          parts: {
+            app: { cfg: { instances: 8, capacity: 8, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, fullWhy: 'A request holds its slot until the cache or the database answers.' },
+            cache: { cfg: { capacity: 32, serviceMs: 1, serviceCv: 0.3, hitRate: 0.95, queueLimit: 256 } },
+            db: { cfg: { capacity: 2, serviceMs: 25, serviceCv: 0.5, queueLimit: 64, lockMs: 0 }, fullWhy: 'It was sized for what the cache misses. Without the cache it meets the real read traffic, more than six times what it can serve.' }
+          },
+          needWhy: {
+            db: 'The cache is only a copy. Updates have to be written to the database, and a read the cache misses has to be answered from it.',
+            cache: 'After writing the database, the update deletes the cached key. Otherwise readers keep getting the old price until the TTL runs out. Deleting is safer than updating: deletes are idempotent.'
+          },
+          bad: {
+            'client>db': 'Shoppers never talk to the database directly: the product service does.',
+            'client>cache': 'Shoppers never read the cache directly: the product service does.',
+            'cache>db': 'In cache-aside the service reads the database on a miss and fills the cache. The cache never calls the database itself.',
+            'db>cache': 'The database never pushes into the cache. The service fills it after a miss, and deletes keys after a write.'
+          },
+          traps: [
+            { name: 'no cache: the database meets every read', drop: ['cache'] },
+            { name: 'cache drawn but bypassed: the service reads the database', cut: [['app', 'cache']] },
+            { name: 'cache placed behind the database', cut: [['app', 'cache']], wire: [['db', 'cache']] },
+            { name: 'updates written only to the cache', cut: [['app', 'db']] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -166,10 +317,65 @@
     ],
     explain: ['Explain how read replicas work, what replication lag causes, and how you deal with it.', ['Writes to the primary, reads from replicas', 'Async replication → lag → stale reads', 'A read-your-writes technique', 'Replicas do not scale writes / failover trade-offs']],
     duck: ['I just saved my changes — why does the page still show the old data?', 'Why don\'t replicas help when there are too many writes?'],
-    lab: {
-      type: 'order', brief: 'Replication is asynchronous. Put the failover that loses an acknowledged write in order.',
-      items: ['The primary commits a write and tells the client it succeeded', 'The primary crashes before that write has streamed to any replica', 'Health checks fail until the primary is declared dead', 'The most up-to-date replica is promoted, without that write', 'Applications reconnect to the new primary and writes resume']
-    }
+    lab: { type: 'seq', parts: [
+      { type: 'order', brief: 'Replication is asynchronous. Put the failover that loses an acknowledged write in order.',
+        items: ['The primary commits a write and tells the client it succeeded', 'The primary crashes before that write has streamed to any replica', 'Health checks fail until the primary is declared dead', 'The most up-to-date replica is promoted, without that write', 'Applications reconnect to the new primary and writes resume']
+      },
+      { type: 'diagram', brief: 'Draw a profile service with asynchronous read replicas: 8,000 reads a second of other people\'s profiles, 1,000 profile updates a second, and 500 reads a second from users looking at a change they have just made.',
+        labels: { client: 'Users', lb: 'Load balancer', app: 'Profile service', db: 'Primary', stream: 'Change stream (WAL)', replica: 'Read replicas (3)', shards: 'Sharded database' },
+        required: ['client', 'lb', 'app', 'db', 'stream', 'replica'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'db'], ['app', 'replica'], ['db', 'stream'], ['stream', 'replica']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], db: [480, 30], stream: [630, 30], replica: [630, 250] },
+        why: {
+          lb: 'Spreads requests over the profile service fleet.',
+          app: 'Sends every write to the primary. Reads go to a replica, except a user\'s own reads for a few seconds after they write, which go to the primary so they always see their change.',
+          db: 'Takes every write, and the few reads that must see the latest one. It is the only place a write may land, and it acknowledges a write without waiting for the replicas.',
+          stream: 'The primary\'s log of changes. The replicas apply each change from it a little after the primary committed it: that delay is the replication lag.',
+          replica: 'Applies the primary\'s changes as they stream in and serves the other reads. Each copy has to apply every write as well, which is why replicas scale reads only.'
+        },
+        decoys: {
+          shards: 'The primary keeps up with 1,000 writes a second. Sharding is for writes that outgrow one primary.'
+        },
+        sim: {
+          load: '8,000 reads a second of other users\' profiles, 1,000 updates a second and 500 reads a second of a user\'s own just-changed profile (all assumptions). Each copy serves about 4,000 queries a second (an assumption).',
+          scale: 20,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Updates', rps: 1000, needs: ['db', 'replica'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'replica', { instead: 'db' }], ['db', 'stream'], ['stream', 'replica'], ['db', 'replica', { instead: 'stream' }]] },
+            { label: 'Reads of your own change', rps: 500, needs: ['db'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'db'], ['app', 'replica', { instead: 'db' }]] },
+            { label: 'Other reads', rps: 8000, needs: ['replica'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'replica'], ['app', 'db', { instead: 'replica' }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 12, capacity: 8, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so every request lands on one server.', fullWhy: 'A request holds its slot until the database it asked has answered.' },
+            db: { cfg: { capacity: 4, serviceMs: 20, serviceCv: 0.5, queueLimit: 64, lockMs: 0 }, fullWhy: 'One primary serves about 4,000 queries a second. The reads only fit once the replicas take them.' },
+            stream: { cfg: { partitions: 8, queueLimit: 4000 } },
+            replica: { cfg: { instances: 3, capacity: 4, serviceMs: 20, serviceCv: 0.5, queueLimit: 64, lockMs: 0 } }
+          },
+          needWhy: {
+            db: 'Every write has to land on the primary, and right after a write the user\'s own reads have to see it. A replica may still be behind.',
+            replica: 'The replicas serve the reads, and they only stay useful while the primary streams every change to them.'
+          },
+          bad: {
+            'client>db': 'Users never talk to a database directly: the profile service does.',
+            'client>replica': 'Users never talk to a database directly: the profile service does.',
+            'lb>db': 'A load balancer spreads requests over the service. It does not know which reads must see the latest write.',
+            'lb>replica': 'A load balancer spreads requests over the service. It does not run queries.',
+            'replica>db': 'Changes flow one way, from the primary to the replicas. A replica never writes to the primary.',
+            'app>stream': 'The service writes to the primary. The change stream is the primary\'s own log, so nothing else writes to it.',
+            'stream>db': 'Changes flow one way, from the primary\'s log to the replicas.'
+          },
+          traps: [
+            { name: 'every read on the primary', drop: ['replica'] },
+            { name: 'writes and own reads sent to the replicas', cut: [['app', 'db']] },
+            { name: 'replicas that never receive the primary\'s changes', drop: ['stream'] },
+            { name: 'no load balancer in front of the service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -210,10 +416,58 @@
     ],
     explain: ['Explain how sharding works, how you would choose a shard key, and what gets harder.', ['Split data by a shard key across machines', 'Range vs hash (vs directory) trade-offs', 'Consistent hashing limits data movement', 'Costs: hot keys, cross-shard queries/transactions']],
     duck: ['How do you decide which machine a piece of data lives on?', 'What breaks when one user is a thousand times more popular than the rest?'],
-    lab: {
-      type: 'sort', brief: 'Which partitioning strategy?', buckets: ['Range', 'Hash', 'Directory'],
-      items: [['Efficient scans over a time range', 0], ['Even spread, but range queries hit every shard', 1], ['A lookup service maps each tenant to a shard', 2], ['Sequential keys pile onto the last shard', 0], ['Move one big customer to its own shard without rehashing', 2], ['Pairs with consistent hashing to limit data movement', 1]]
-    }
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Which partitioning strategy?', buckets: ['Range', 'Hash', 'Directory'],
+        items: [['Efficient scans over a time range', 0], ['Even spread, but range queries hit every shard', 1], ['A lookup service maps each tenant to a shard', 2], ['Sequential keys pile onto the last shard', 0], ['Move one big customer to its own shard without rehashing', 2], ['Pairs with consistent hashing to limit data movement', 1]]
+      },
+      { type: 'diagram', brief: 'Draw the data layer for 4,000 writes and 6,000 reads a second, where about 30% of everything concerns one celebrity account. One machine serves about 3,000 queries a second.',
+        labels: { client: 'Users', lb: 'Load balancer', app: 'App servers', cache: 'Cache', shards: 'Sharded DB (4 shards, hash of user ID)', db: 'Single database' },
+        required: ['client', 'lb', 'app', 'cache', 'shards'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'cache'], ['app', 'shards']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], cache: [480, 40], shards: [630, 250] },
+        why: {
+          lb: 'Spreads requests over the app servers.',
+          app: 'Hashes the user ID to find the shard that holds that user\'s data, and reads the cache before the shard.',
+          cache: 'Answers 90% of reads, the celebrity\'s included, so the shard that holds the hot key only sees a share of the misses. Caching is one of the ways to handle a hot key.',
+          shards: 'Splits the data by a hash of the user ID, so each of the four machines holds and writes only a part. Nearly every query is scoped to one user, so it touches one shard.'
+        },
+        decoys: {
+          db: 'One machine would have to take all 4,000 writes a second, more than it can serve. Writes that outgrow a single machine are what sharding is for.'
+        },
+        sim: {
+          load: '4,000 writes and 6,000 reads a second, and about 30% of all requests concern one celebrity account (all assumptions). The cache hits 90% of reads. Each shard, like a single database, serves about 3,000 queries a second (an assumption).',
+          scale: 10,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'Writes', rps: 4000, needs: ['shards'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'shards'], ['app', 'db', { instead: 'shards' }]] },
+            { label: 'Reads', rps: 6000, aside: ['cache', 'shards'], needs: ['shards'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'cache'], ['app', 'shards'], ['app', 'db', { instead: ['shards', 'cache'] }]] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 12, capacity: 8, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so every request lands on one server.', fullWhy: 'A request holds its slot until the store it asked has answered.' },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 0.9, queueLimit: 512 } },
+            shards: { cfg: { capacity: 12, shardCount: 4, shardCapacity: 3, serviceMs: 10, serviceCv: 0.5, queueLimit: 32, hotKeyFraction: 0.3 }, fullWhy: 'The celebrity\'s key always hashes to the same shard. Hashing spreads keys, not the load within one key, so that shard fills while the other three still have room.' },
+            db: { cfg: { capacity: 3, serviceMs: 10, serviceCv: 0.5, queueLimit: 32, lockMs: 0 }, fullWhy: 'One machine takes every write, and the writes alone are more than it can serve.' }
+          },
+          needWhy: {
+            shards: 'No single machine here can take 4,000 writes a second. The data has to be split, so each machine holds and writes only a part.'
+          },
+          bad: {
+            'client>shards': 'Users never talk to the database directly: the app servers do.',
+            'client>cache': 'Users never read the cache directly: the app servers do.',
+            'lb>shards': 'A load balancer spreads requests over the app servers. It does not know which shard holds a user.',
+            'cache>shards': 'The app reads a shard on a miss and fills the cache. The cache never calls the shards itself.'
+          },
+          traps: [
+            { name: 'one database instead of shards', drop: ['shards'], add: ['db'], wire: [['app', 'db']] },
+            { name: 'shards, but nothing takes the load off the hot key', drop: ['cache'] },
+            { name: 'cache drawn, but the app reads the shards directly', cut: [['app', 'cache']] },
+            { name: 'no load balancer in front of the app servers', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -293,10 +547,69 @@
     ],
     explain: ['Explain how you decide which kind of data store to use, with three examples.', ['Relational as the default, and why', 'At least three specialised stores matched to workloads', 'Blobs go to object storage', 'Each extra store has an operational/sync cost']],
     duck: ['Why not put everything in one database?', 'Why not use a different perfect database for every single feature?'],
-    lab: {
-      type: 'sort', brief: 'Match the workload to the store.', buckets: ['Relational', 'Key-value', 'Object store', 'Time-series', 'Vector', 'Graph'],
-      items: [['Orders with multi-row transactions and joins', 0], ['Session lookup by session ID at 100k QPS', 1], ['4 GB video files', 2], ['CPU metrics per host every 10 seconds', 3], ['The 10 most similar embeddings', 4], ['Friends-of-friends within 3 hops', 5], ['Product images and backups', 2], ['Shopping cart fetched by user ID', 1]]
-    }
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Match the workload to the store.', buckets: ['Relational', 'Key-value', 'Object store', 'Time-series', 'Vector', 'Graph'],
+        items: [['Orders with multi-row transactions and joins', 0], ['Session lookup by session ID at 100k QPS', 1], ['4 GB video files', 2], ['CPU metrics per host every 10 seconds', 3], ['The 10 most similar embeddings', 4], ['Friends-of-friends within 3 hops', 5], ['Product images and backups', 2], ['Shopping cart fetched by user ID', 1]]
+      },
+      { type: 'diagram', brief: 'Draw the stores behind a shop at peak: 500 orders, 2,000 product searches, 2,000 product image loads and 20,000 session lookups a second. Give each access pattern the store that fits it.',
+        labels: { client: 'Shoppers', app: 'Shop service', db: 'PostgreSQL (orders)', search: 'Search index (products)', blob: 'Object storage (images)', cache: 'Key-value store (sessions)', warehouse: 'Time-series database', index: 'Vector store' },
+        required: ['client', 'app', 'db', 'search', 'blob', 'cache'],
+        edges: [['client', 'app'], ['app', 'db'], ['app', 'search'], ['app', 'blob'], ['app', 'cache']],
+        layout: { client: [10, 170], app: [240, 170], cache: [480, 10], search: [630, 120], blob: [630, 260], db: [480, 330] },
+        why: {
+          app: 'Sends each kind of request to the store built for it.',
+          db: 'Orders need multi-row transactions and joins, which is what a relational database is for. It stays the default and the source of truth.',
+          search: 'An inverted index lists, for each word, the products that contain it, so a text query with relevance ranking is fast. It is kept in step with the product data by a change stream, not drawn here.',
+          blob: 'Large immutable files, cheap and durable. The database keeps only each image\'s key.',
+          cache: 'Lookups by a known key at a very high rate, which is all a session needs.'
+        },
+        decoys: {
+          warehouse: 'Nothing in this brief is a stream of timestamped points. Every extra store is another system to run and keep in sync.',
+          index: 'Nobody asked for similarity search over embeddings. Adding a store to avoid one awkward query is the pitfall.'
+        },
+        sim: {
+          load: '500 orders, 2,000 searches, 2,000 image loads and 20,000 session lookups a second (all assumptions). The orders database serves about 1,600 queries a second (an assumption), comfortably more than the orders need.',
+          scale: 20,
+          goals: { errors: 1, p99: 250 },
+          flows: [
+            { label: 'Orders', rps: 500, needs: ['db'],
+              hops: [['client', 'app'], ['app', 'db'], ['app', 'cache', { instead: 'db' }]] },
+            { label: 'Product searches', rps: 2000, needs: ['search'],
+              hops: [['client', 'app'], ['app', 'search'], ['app', 'db', { instead: 'search' }]] },
+            { label: 'Image loads', rps: 2000, needs: ['blob'],
+              hops: [['client', 'blob'], ['client', 'app', { instead: 'blob' }], ['app', 'blob'], ['app', 'db', { instead: 'blob' }]] },
+            { label: 'Session lookups', rps: 20000, needs: ['cache'],
+              hops: [['client', 'app'], ['app', 'cache'], ['app', 'db', { instead: 'cache' }]] }
+          ],
+          parts: {
+            app: { cfg: { instances: 16, capacity: 8, serviceMs: 2, serviceCv: 0.5, queueLimit: 64 }, fullWhy: 'A request holds its slot until the store it asked has answered.' },
+            db: { cfg: { capacity: 4, serviceMs: 50, serviceCv: 0.5, queueLimit: 64, lockMs: 0 }, fullWhy: 'It was sized for orders. Every access pattern moved into it adds load it was never meant to carry.' },
+            search: { cfg: { capacity: 12, serviceMs: 8, serviceCv: 0.5, queueLimit: 128, readFraction: 1, indexMs: 0 } },
+            blob: { cfg: { capacity: 64, serviceMs: 30, serviceCv: 0.4, queueLimit: 256, prefixRps: 1000 } },
+            cache: { cfg: { capacity: 64, serviceMs: 1, serviceCv: 0.3, hitRate: 1, queueLimit: 512 } }
+          },
+          needWhy: {
+            db: 'Orders need multi-row transactions and joins: the relational database\'s job.',
+            search: 'Searching by words in a description needs an inverted index from terms to products. A B-tree orders whole values and cannot rank by relevance.',
+            blob: 'Images belong in object storage, with only their key in the database. In the database they bloat it and slow every backup.',
+            cache: 'Sessions are looked up by a known key at a very high rate: a key-value store\'s job.'
+          },
+          bad: {
+            'client>db': 'Shoppers never talk to a database directly: the shop service does.',
+            'client>search': 'Shoppers search through the shop service.',
+            'client>cache': 'Sessions are read by the shop service, not by shoppers.',
+            'db>blob': 'The database keeps the image\'s key. Images are fetched from object storage, not through the database.',
+            'db>search': 'Keeping the index in step with the database is a change stream\'s job, and it is not part of this brief.'
+          },
+          traps: [
+            { name: 'everything in the one relational database', drop: ['search', 'blob', 'cache'] },
+            { name: 'product search as SQL on the orders database', drop: ['search'] },
+            { name: 'images stored in the database', drop: ['blob'] },
+            { name: 'sessions in the relational database', drop: ['cache'] },
+            { name: 'orders kept in the key-value store', drop: ['db'] }
+          ]
+        } }
+    ] }
   });
 
   T({
@@ -338,10 +651,57 @@
     ],
     explain: ['Explain the main ways to generate unique IDs in a distributed system and how you would choose.', ['Auto-increment and its limits', 'UUID v4: no coordination, not sortable', 'Snowflake: timestamp + machine + sequence, 64-bit, sortable', 'Selection criteria: sortability, size, coordination, guessability']],
     duck: ['Why can\'t every server just count 1, 2, 3…?', 'What is inside a Snowflake ID and why those parts?'],
-    lab: {
-      type: 'sort', brief: 'Which ID scheme?', buckets: ['UUID v4', 'Snowflake', 'DB auto-increment'],
-      items: [['No coordination at all, but random order hurts index locality', 0], ['64 bits: timestamp + machine ID + sequence', 1], ['Roughly time-sortable and fits in a bigint', 1], ['Simple, but one database is a bottleneck', 2], ['Exposes how many orders you have', 2], ['Sensitive to the clock going backwards', 1], ['128 bits; collisions are negligibly unlikely', 0]]
-    }
+    lab: { type: 'seq', parts: [
+      { type: 'sort', brief: 'Which ID scheme?', buckets: ['UUID v4', 'Snowflake', 'DB auto-increment'],
+        items: [['No coordination at all, but random order hurts index locality', 0], ['64 bits: timestamp + machine ID + sequence', 1], ['Roughly time-sortable and fits in a bigint', 1], ['Simple, but one database is a bottleneck', 2], ['Exposes how many orders you have', 2], ['Sensitive to the clock going backwards', 1], ['128 bits; collisions are negligibly unlikely', 0]]
+      },
+      { type: 'diagram', brief: 'Draw how 6,000 new orders a second get IDs that are unique across an orders database split into eight shards, roughly sortable by time, and handed out without one central bottleneck.',
+        labels: { client: 'Shoppers', lb: 'Load balancer', app: 'Order service', idgen: 'Snowflake-style ID generators', shards: 'Orders database (8 shards, hash of ID)', db: 'Central sequence (auto-increment)' },
+        required: ['client', 'lb', 'app', 'idgen', 'shards'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'idgen'], ['app', 'shards']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], idgen: [480, 40], shards: [630, 250] },
+        why: {
+          lb: 'Spreads new orders over the order service fleet.',
+          app: 'Gets an ID for each new order, then inserts the order into the shard that ID hashes to.',
+          idgen: 'Each generator packs a timestamp, its own machine ID and a per-machine sequence into 64 bits. Generators never coordinate per ID, so they scale with the fleet. They need unique machine IDs and sane clocks, and can just as well run inside each app server.',
+          shards: 'Holds the orders, split by a hash of the ID. Time-ordered IDs would pile onto the newest shard of a range-partitioned store; hashing spreads them.'
+        },
+        decoys: {
+          db: 'One shared counter is simple and ordered, but every insert in the system queues on the same database, it is a single point of failure, and the numbers leak how many orders you take.'
+        },
+        sim: {
+          load: '6,000 new orders a second (an assumption). Each ID from one central sequence holds that counter\'s lock in turn, so it passes at most about 2,500 a second (an assumption), however many connections ask.',
+          scale: 10,
+          goals: { errors: 1, p99: 150 },
+          flows: [
+            { label: 'New orders', rps: 6000, needs: ['idgen', 'shards'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'idgen'], ['app', 'db', { instead: 'idgen' }], ['app', 'shards']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 8, capacity: 4, serviceMs: 3, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so every order lands on one server.', fullWhy: 'An order holds its slot until it has an ID and the insert has finished.' },
+            idgen: { cfg: { instances: 8, capacity: 16, serviceMs: 0.2, serviceCv: 0.3, queueLimit: 256 } },
+            shards: { cfg: { capacity: 32, shardCount: 8, shardCapacity: 4, serviceMs: 10, serviceCv: 0.5, queueLimit: 64, hotKeyFraction: 0 } },
+            db: { cfg: { capacity: 16, serviceMs: 1, serviceCv: 0.3, queueLimit: 64, readFraction: 0, lockMs: 4 }, fullWhy: 'Every ID is a write to the same counter, and each waits for the lock held by the ones before it. More connections only make the queue longer.' }
+          },
+          needWhy: {
+            idgen: 'Every order needs an ID that is unique across all eight shards. A shard counting 1, 2, 3 on its own hands out IDs that other shards also use, and one shared counter makes every insert queue on one database.',
+            shards: 'The order has to be stored, on the shard its ID hashes to.'
+          },
+          bad: {
+            'client>idgen': 'Shoppers never ask for IDs: the order service does.',
+            'client>shards': 'Shoppers never talk to the database directly: the order service does.',
+            'idgen>shards': 'The generator hands the ID back to the order service, which does the insert.',
+            'lb>idgen': 'A load balancer spreads orders over the service. It does not hand out IDs.'
+          },
+          traps: [
+            { name: 'every insert takes its ID from one central sequence', drop: ['idgen'], add: ['db'], wire: [['app', 'db']] },
+            { name: 'each shard numbers its own orders', drop: ['idgen'] },
+            { name: 'ID generators drawn but never asked', cut: [['app', 'idgen']] },
+            { name: 'no load balancer in front of the order service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
+    ] }
   });
 
 })(SD.T);

@@ -20,7 +20,8 @@ window.SD = window.SD || {};
   var KIND = {
     client: 'client', cdn: 'cdn', lb: 'lb', gateway: 'apigateway', app: 'service', cache: 'cache', db: 'db', replica: 'db',
     queue: 'queue', worker: 'worker', blob: 'objectstore', search: 'searchindex', ws: 'service', idgen: 'service', ledger: 'db', psp: 'service',
-    index: 'service', features: 'service', ranker: 'service', warehouse: 'db'
+    index: 'service', features: 'service', ranker: 'service', warehouse: 'db',
+    shards: 'shard', stream: 'streambroker', topic: 'pubsub', autoscaler: 'autoscaler', router: 'region', app2: 'service', db2: 'db'
   };
   var FRONTS = { lb: 1, apigateway: 1 };       // kinds that spread traffic over a fleet
   var ABSORBS = { cache: 1, cdn: 1 };          // kinds that answer a share of requests themselves
@@ -72,6 +73,12 @@ window.SD = window.SD || {};
       return { spec: f, edges: edges, seen: seen };
     });
 
+    // A controller is reached when it is drawn and points at a box that requests reach.
+    Object.keys(sim.controls || {}).forEach(function (id) {
+      var target = sim.controls[id];
+      if (design.nodes[id] && drawn(id, target) && reached[target]) { reached[id] = 1; usedEdge[ek(id, target)] = 1; }
+      else if (sim.needs && sim.needs.indexOf(id) >= 0) problems.push({ type: 'unserved', flow: '', id: id, text: 'Nothing is wired as the ' + name(id) + ' for the ' + name(target) + '. ' + ((sim.needWhy && sim.needWhy[id]) || (spec.why && spec.why[id]) || '') });
+    });
     /* Arrows nobody travels, and boxes nothing reaches. */
     var hopSet = {};
     sim.flows.forEach(function (f) { f.hops.forEach(function (hp) { hopSet[ek(hp[0], hp[1])] = 1; }); });
@@ -102,7 +109,7 @@ window.SD = window.SD || {};
         var fronted = Object.keys(design.edges).some(function (k) { var q = k.split('>'); return q[1] === id && usedEdge[k] && FRONTS[kindOf(q[0])]; });
         if (!fronted) { assign(cfg, p.solo); solo[id] = 1; }
       }
-      if (id === 'client') assign(cfg, { rps: total / scale, timeoutMs: sim.timeoutMs || 3000, retries: 0 });
+      if (id === 'client') assign(cfg, { rps: total / scale, timeoutMs: sim.timeoutMs || 3000, retries: 0 }, sim.traffic ? { traffic: sim.traffic.pattern, trafficPeriodS: sim.traffic.periodS } : null);
       return cfg;
     }
     // A worker that is called directly instead of pulling from a queue behaves like any other server.
@@ -114,6 +121,8 @@ window.SD = window.SD || {};
       if (playerEdge) { (credit[playerEdge] = credit[playerEdge] || []); if (credit[playerEdge].indexOf(id) < 0) credit[playerEdge].push(id); }
     }
     Object.keys(reached).forEach(function (id) { node(id, engineKind(id), config(id)); });
+    // Controllers (an autoscaler) carry no requests: they act on the box their arrow points at.
+    Object.keys(sim.controls || {}).forEach(function (id) { if (reached[id]) edge(id, sim.controls[id], 1, ek(id, sim.controls[id])); });
     var cfgById = {}; nodes.forEach(function (n) { cfgById[n.id] = n.config; });
 
     /* How much of each flow arrives at each node (needed to split traffic where flows part ways). */
@@ -162,7 +171,9 @@ window.SD = window.SD || {};
       });
     });
 
-    return { topology: { nodes: nodes, edges: edges }, credit: credit, problems: problems, solo: solo, scale: scale, reached: reached, usedEdge: usedEdge };
+    // Scheduled faults (a region going down, a partition) only touch boxes the player drew.
+    var faults = (sim.faults || []).filter(function (f) { return f.nodeId ? !!cfgById[f.nodeId] : true; });
+    return { topology: { nodes: nodes, edges: edges, faults: faults }, credit: credit, problems: problems, solo: solo, scale: scale, reached: reached, usedEdge: usedEdge };
   }
 
   /* ---------- run ---------- */

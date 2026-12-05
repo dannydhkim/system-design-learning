@@ -36,9 +36,9 @@ for (const [where, lab] of labs) {
   const offered = new Set([...lab.required, ...Object.keys(lab.decoys || {})]);
   const named = [];
   lab.sim.flows.forEach((f) => { f.hops.forEach((h) => named.push(h[0], h[1], ...(h[2] && h[2].instead ? [].concat(h[2].instead) : []))); named.push(...(f.needs || []), ...(f.aside || [])); });
-  named.push(...Object.keys(lab.sim.parts || {}));
+  named.push(...Object.keys(lab.sim.parts || {}), ...Object.keys(lab.sim.controls || {}), ...Object.values(lab.sim.controls || {}));
   for (const id of named) if (!offered.has(id)) errors.push(where + ': sim names a component the lab does not offer: ' + id);
-  for (const id of lab.required) if (!lab.sim.flows.some((f) => (f.needs || []).includes(id) || f.hops.some((h) => h.includes(id)))) errors.push(where + ': required component is on no flow: ' + id);
+  for (const id of lab.required) if (!(lab.sim.controls || {})[id] && !lab.sim.flows.some((f) => (f.needs || []).includes(id) || f.hops.some((h) => h.includes(id)))) errors.push(where + ': required component is on no flow: ' + id);
 
   const t0 = Date.now();
   console.log('\n' + where);
