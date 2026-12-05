@@ -532,7 +532,71 @@
         'The worker inserts the post ID into each remaining follower\'s cached list',
         'A follower opens the app and the timeline service reads one copy of the list',
         'The timeline service hydrates the IDs into posts and authors'
-      ] }
+      ] },
+      { type: 'diagram', brief: 'Draw the home timeline at the scale you just estimated: 11,600 timeline opens a second, each merging in the recent posts of the big accounts it follows, and 1,160 new posts a second fanned out to followers\' cached lists.',
+        labels: { lb: 'Load balancer', app: 'Timeline service', idgen: 'Snowflake ID service', db: 'Tweet store', queue: 'Fan-out queue', worker: 'Fan-out workers', replica: 'Social graph (follower lists)', cache: 'Cache tier (timeline lists, tweets)' },
+        required: ['client', 'lb', 'app', 'idgen', 'db', 'queue', 'worker', 'replica', 'cache'],
+        edges: [['client', 'lb'], ['lb', 'app'], ['app', 'idgen'], ['app', 'db'], ['app', 'cache'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'replica'], ['worker', 'cache']],
+        layout: { client: [10, 170], lb: [165, 170], app: [320, 170], idgen: [480, 30], db: [630, 30], cache: [480, 170], queue: [320, 320], worker: [480, 320], replica: [630, 320] },
+        why: {
+          lb: 'Spreads opens and posts over the timeline service fleet.',
+          app: 'On a post it gets an ID, stores the tweet, queues the fan-out and replies. On an open it reads your cached list, merges in the big accounts you follow and hydrates the IDs into tweets.',
+          idgen: 'Hands out 64-bit Snowflake IDs that sort by time, so a list of IDs is already in timeline order without loading a single tweet.',
+          db: 'The source of truth for tweets. Every cached list can be rebuilt from it and the social graph, so it only sees writes and cache misses.',
+          cache: 'Each active user\'s timeline as a capped list of about 800 tweet IDs, plus the recent tweets of the biggest accounts and the tweet bodies used to hydrate a page. An open is a handful of lookups here.',
+          queue: 'The post is acknowledged as soon as it is stored. Fan-out takes seconds, or minutes for a big account, so it happens off the request.',
+          worker: 'Reads the author\'s follower list, skips followers who have not been active in 30 days, and inserts the tweet ID into each remaining follower\'s list. Accounts with millions of followers are skipped and merged in at read time instead.',
+          replica: 'Who follows whom. The fan-out workers read it to find out whose lists a new tweet goes into.'
+        },
+        decoys: {
+          search: 'Search is the inverse design, written once and read across every shard. A home timeline is read from the precomputed lists.',
+          blob: 'Images and video are out of scope here: the lists hold tweet IDs, not media.'
+        },
+        sim: {
+          load: '11,600 timeline opens a second and 46,300 big-account lookups a second merged into them (both from your estimate), and 1,160 new posts a second. Fanning one post out to about 200 followers keeps a worker busy for about 400 ms.',
+          scale: 100,
+          goals: { errors: 1, p99: 250 },
+          flows: [
+            { label: 'Timeline opens', rps: 11600, aside: ['cache', 'db'], needs: ['cache'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'cache'], ['app', 'db']] },
+            { label: 'Big-account posts merged on open', rps: 46300, aside: ['cache', 'db'], needs: ['cache'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'cache'], ['app', 'db']] },
+            { label: 'New posts', rps: 1160, needs: ['idgen', 'db', 'worker', 'replica', 'cache'],
+              hops: [['client', 'lb'], ['client', 'app', { instead: 'lb' }], ['lb', 'app'], ['app', 'idgen'], ['app', 'db'], ['app', 'queue'], ['app', 'worker', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'replica'], ['worker', 'cache']] }
+          ],
+          parts: {
+            lb: { cfg: { capacity: 512, serviceMs: 0.5, queueLimit: 1024 } },
+            app: { cfg: { instances: 16, capacity: 2, serviceMs: 4, serviceCv: 0.5, queueLimit: 64 }, solo: { instances: 1 }, soloWhy: 'Nothing spreads the traffic, so every open and post lands on one server however many you run.', fullWhy: 'A request holds its slot until everything it called has answered.' },
+            idgen: { cfg: { capacity: 32, serviceMs: 1, serviceCv: 0.3, queueLimit: 128 } },
+            cache: { cfg: { capacity: 128, serviceMs: 1, serviceCv: 0.4, hitRate: 0.99, queueLimit: 512 } },
+            db: { cfg: { capacity: 4, serviceMs: 10, serviceCv: 0.7, queueLimit: 64, lockMs: 0 }, fullWhy: 'It is sized for posts and cache misses. Assembling every open from the tweets of 200 accounts is fifty times the traffic it was built for.' },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 4, capacity: 4, serviceMs: 400, serviceCv: 0.6, queueLimit: 16 } },
+            replica: { cfg: { capacity: 16, serviceMs: 5, serviceCv: 0.5, queueLimit: 64, lockMs: 0 } }
+          },
+          needWhy: {
+            cache: 'Without precomputed lists every open has to gather and sort the recent tweets of everyone you follow.',
+            idgen: 'Each tweet needs an ID that sorts by time, from a service that never hands out the same one twice.',
+            db: 'The tweet has to be stored before anything is fanned out: the cached lists only hold its ID.',
+            worker: 'Something has to copy each new tweet ID into its followers\' lists.',
+            replica: 'The fan-out workers cannot know whose lists to update without the follower list.'
+          },
+          bad: {
+            'client>cache': 'Clients never read the cache directly: the timeline service merges and hydrates the list.',
+            'client>db': 'Clients never talk to the tweet store directly.',
+            'client>queue': 'Clients do not publish to the fan-out queue; the timeline service does, after it has stored the tweet.',
+            'lb>cache': 'A load balancer spreads requests. It does not read timelines.',
+            'app>replica': 'The timeline service never needs the follower list: the read path is already precomputed. Only the fan-out workers read it.',
+            'worker>db': 'The tweet is already stored. The workers only write IDs into followers\' lists.'
+          },
+          traps: [
+            { name: 'no timeline cache: every open is assembled from the tweet store', drop: ['cache'] },
+            { name: 'no fan-out queue: the service fans out before it replies', drop: ['queue'], wire: [['app', 'worker']] },
+            { name: 'fan-out workers that never read the social graph', drop: ['replica'] },
+            { name: 'fan-out queue that nothing reads', drop: ['worker', 'replica'] },
+            { name: 'no load balancer in front of the timeline service', drop: ['lb'], wire: [['client', 'app']] }
+          ]
+        } }
     ] }
   });
 
@@ -602,7 +666,68 @@
         'The debit settles and the funds are in the account: succeeded',
         'Stripe sends payment_intent.succeeded; the endpoint verifies it and returns 2xx',
         'The merchant records the event ID and then fulfils the order'
-      ] }
+      ] },
+      { type: 'diagram', brief: 'Draw the payment path at the Black Friday average you estimated, about 868 requests a second: new payments that reach the card networks, retries that must not charge twice, and the events that feed the Ledger and the merchant\'s webhooks.',
+        labels: { client: 'Merchant\'s server', gateway: 'API (keys, rate limits)', app: 'PaymentIntents service', db: 'Payments DB (intents, idempotency keys)', psp: 'Card networks and banks', queue: 'Event stream', worker: 'Event consumers (Ledger, webhooks)', ledger: 'Ledger (double-entry)' },
+        required: ['client', 'gateway', 'app', 'db', 'psp', 'queue', 'worker', 'ledger'],
+        edges: [['client', 'gateway'], ['gateway', 'app'], ['app', 'db'], ['app', 'psp'], ['app', 'queue'], ['queue', 'worker'], ['worker', 'ledger']],
+        layout: { client: [10, 170], gateway: [165, 170], app: [320, 170], db: [480, 30], psp: [630, 170], queue: [320, 320], worker: [480, 320], ledger: [630, 320] },
+        why: {
+          gateway: 'Checks the API key, applies rate limits and spreads merchants over the PaymentIntents fleet.',
+          app: 'Looks up the idempotency key first. A key it has seen gets the stored response; a new one creates the PaymentIntent, asks the card network and records the outcome as events.',
+          db: 'Holds each PaymentIntent and every idempotency key with the response it produced, for 24 hours. It has to be durable: a lost key turns the next retry into a second charge.',
+          psp: 'The only place money actually moves. Slow, outside your control, and able to time out with the outcome unknown.',
+          queue: 'Every state change is published as an event once and kept, so the Ledger and the webhooks read the same record at their own pace.',
+          worker: 'Turns events into double-entry Ledger entries, and delivers webhooks to merchants, retrying for up to three days when an endpoint is down.',
+          ledger: 'An immutable log of balance changes. Clearing accounts that should return to zero show a missing or wrong event.'
+        },
+        decoys: {
+          cache: 'An idempotency key cannot live only in a cache: once it is evicted, a retry looks new and charges the customer again.',
+          cdn: 'Nothing in a payment is static or shared between merchants, so there is nothing to serve from the edge.'
+        },
+        sim: {
+          load: '800 new payments and 68 retries with an idempotency key already seen (an assumption, about 1 request in 13) a second, 868 in all. The card networks answer in about 300 ms. Writing one payment\'s double-entry events to the Ledger takes about 50 ms (an assumption).',
+          scale: 2,
+          timeoutMs: 5000,
+          goals: { errors: 1, p99: 800 },
+          flows: [
+            { label: 'New payments', rps: 800, needs: ['db', 'psp', 'ledger', 'worker'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'db'], ['app', 'psp'], ['app', 'queue'], ['app', 'ledger', { instead: 'queue' }], ['queue', 'worker'], ['worker', 'ledger']] },
+            { label: 'Retries with a known idempotency key', rps: 68, needs: ['db'],
+              hops: [['client', 'gateway'], ['client', 'app', { instead: 'gateway' }], ['gateway', 'app'], ['app', 'db']] }
+          ],
+          parts: {
+            gateway: { cfg: { capacity: 512, serviceMs: 1, queueLimit: 1024, rateLimitRps: 2000, burst: 2000, authFailRate: 0 } },
+            app: { cfg: { instances: 16, capacity: 16, serviceMs: 4, serviceCv: 0.5, queueLimit: 128 }, solo: { instances: 1 }, soloWhy: 'Nothing in front of it spreads merchants over the fleet, so they can only reach one server.', fullWhy: 'Each payment holds a slot for as long as the card network, and anything else it waits on, takes to answer.' },
+            db: { cfg: { capacity: 32, serviceMs: 6, serviceCv: 0.5, queueLimit: 128, lockMs: 0 } },
+            psp: { cfg: { capacity: 2000, serviceMs: 300, serviceCv: 0.4, queueLimit: 2000 } },
+            queue: { cfg: { queueLimit: 20000 } },
+            worker: { cfg: { instances: 12, capacity: 8, serviceMs: 5, serviceCv: 0.5 } },
+            ledger: { cfg: { capacity: 64, serviceMs: 50, serviceCv: 0.5, queueLimit: 256, lockMs: 0 } }
+          },
+          needWhy: {
+            db: 'Without a durable record of each idempotency key, a retry after a timeout looks like a new payment and charges the customer twice.',
+            psp: 'Only the card networks and banks can move the money.',
+            ledger: 'Every movement of money has to be recorded as balanced debits and credits, or nobody can prove the books are right.',
+            worker: 'Many outcomes arrive after the request has returned (a bank debit settling, a dispute), and the merchant only hears of them by webhook. Something has to deliver those, and retry for up to three days when an endpoint is down.'
+          },
+          bad: {
+            'client>psp': 'Merchants call Stripe, not the card networks: that is the product.',
+            'client>db': 'Merchants never touch the database directly.',
+            'client>ledger': 'Merchants never write to the Ledger.',
+            'gateway>db': 'The API layer checks keys and limits. The PaymentIntents service owns the data.',
+            'gateway>psp': 'The API layer forwards requests to the PaymentIntents service; only that service talks to the card networks.',
+            'worker>psp': 'The consumers record and report what happened. They never move money themselves.',
+            'psp>ledger': 'The card networks are outside Stripe and cannot write to its Ledger. Their answer comes back to the PaymentIntents service.'
+          },
+          traps: [
+            { name: 'no event stream: the Ledger written in the request and no webhooks sent', drop: ['queue', 'worker'], wire: [['app', 'ledger']] },
+            { name: 'idempotency keys kept only in a cache', drop: ['db'], add: ['cache'], wire: [['app', 'cache']] },
+            { name: 'event stream that nothing reads', drop: ['worker'] },
+            { name: 'no API layer in front of the fleet', drop: ['gateway'], wire: [['client', 'app']] },
+            { name: 'no Ledger', drop: ['ledger'] }
+          ]
+        } }
     ] }
   });
 
